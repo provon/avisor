@@ -1260,6 +1260,85 @@ for setup and limitations.
 
 ---
 
+## Stage 27 — Scripted Egress Policies
+
+> ✅ Milestone 1 implemented and verified — design doc:
+> [`docs/design/egress-scripting.md`](design/egress-scripting.md);
+> learning document:
+> [`docs/stages/stage-27-egress-scripting.md`](stages/stage-27-egress-scripting.md).
+
+Let business teams own egress traffic rules as external scripts: a per-route
+Lua hook behind the gateway's declarative route table that switches traffic
+on and off (method, path, header rules) and rewrites request heads (inject
+auth tokens from host-side secrets, add or delete headers) — without the
+sandbox ever holding the secret material and without new gateway code per
+rule.
+
+**Concepts to learn**
+- Why the proxy world standardizes on embedded scripting for traffic policy
+  (Envoy's Lua filter, OpenResty/Kong/APISIX), and how a declarative filter
+  chain plus a scripted escape hatch divides security boundary from business
+  policy.
+- Embedding a sandboxed interpreter: library allow-listing (`string`,
+  `table`, `math`, `utf8` only), removing file-reading base functions
+  (`dofile`, `loadfile`), read-only tables via metatables, instruction-count
+  hooks as a CPU budget, and allocator memory caps.
+- Fail-closed policy design: every script error, budget exhaustion, or
+  contract violation is a local denial, never a fallback to unscripted
+  forwarding.
+- Trust partitioning of headers: gateway-owned authority/framing fields
+  (`host`, `content-length`, `transfer-encoding`, `connection`) versus
+  script-owned business headers, and why the split must be enforced rather
+  than documented.
+- Lua 5.4 from Rust via `mlua`: state-per-connection lifecycles on a
+  thread-per-connection proxy, refcounted table handles, and error hygiene
+  (keeping script values out of security logs).
+
+**Implementation tasks**
+- [x] `script.rs` in `avisor-egress`: `ScriptDef` (startup-validated source
+      plus secret files), a per-connection sandboxed `Vm` (restricted
+      libraries, `dofile`/`loadfile` removed, read-only `secrets`, 200k
+      instruction budget, 1 MiB memory cap, `print` routed to the gateway
+      log), and the `on_request` contract (`allow` with header write-back,
+      `deny` with status/body, everything else 502).
+- [x] Header write-back semantics: lowercase exposure with RFC 9110 §5.3
+      comma-joining, byte-identical pass-through of untouched headers,
+      first-occurrence position/casing for changed ones, sorted appends for
+      new ones, CR/LF rejection, and immutable gateway-owned headers.
+- [x] Config: `mode = script` with `script = FILE` and repeatable
+      `secret NAME = FILE` entries; strict key discipline in both directions
+      (declarative keys rejected in script mode and vice versa); `header`
+      moved into the `inject`/`replace` mode variants.
+- [x] Proxy wiring: an `Inspector` per route (token vs script), one Lua VM
+      per connection, deny responses with script-provided status/body, and
+      log lines that name the route but never carry script values.
+- [x] Verification: 14 unit tests on the contract and sandbox, plus
+      `tests/syscalls.rs::stage27_scripted_egress_policy_gates_and_rewrites`
+      driving the real gateway (scripted credential rewrite seen upstream
+      exactly once, path/method gates with no upstream request, a
+      sandbox-escaping script failing closed with 502, token hygiene).
+
+**Milestone:** ✅ **PASSED** (2026-12-06) — a sandboxed curl calls the
+scripted route and the upstream sees exactly the headers the business policy
+produced (one credential from `secrets`, an added tenant header, a deleted
+tracking header); requests outside the policy's method/path rules are denied
+with the script's status and body and never reach the upstream; a script
+that touches `io` fails closed with 502; the token appears in neither the
+guest environment nor the gateway logs.
+
+**Follow-up (not built):** response-side hooks (`on_response`), hot reload,
+cross-connection state (rate limiting across connections), and a JS engine
+backend behind the same hook trait if business teams ever need it.
+
+**Study material**
+- Envoy `source/extensions/filters/http/lua/` (the reference design) and
+  `docs/design/egress-scripting.md`
+- `mlua` documentation (sandboxing, hooks, memory limits) and the Lua 5.4
+  manual §6 (standard libraries — what each flag exposes)
+- RFC 9110 §5.3 (field-line combining) for the header-table semantics
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.
