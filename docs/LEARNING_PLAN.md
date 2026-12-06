@@ -1339,6 +1339,87 @@ backend behind the same hook trait if business teams ever need it.
 
 ---
 
+## Stage 28 — Multi-Route Transparent Egress
+
+> ✅ Milestone 3 implemented and verified — design record (Milestone 3
+> section):
+> [`docs/design/https-egress-mediation.md`](design/https-egress-mediation.md);
+> learning document:
+> [`docs/stages/stage-28-multi-route-transparent-egress.md`](stages/stage-28-multi-route-transparent-egress.md).
+
+Generalize transparent egress from Milestone 2's single static mapping to
+any number of approved domains with zero client configuration and zero
+address bookkeeping: `transparent = true` in the gateway config (no
+`synthetic_ip` needed — the pool base defaults to 198.18.0.1), and every
+`[[route]]` is reachable by its own name.
+
+**Concepts to learn**
+- Why the synthetic address is a *trusted identity carrier*: DNS answers
+  and connect mappings both live in the Sentry, so the name→address binding
+  is established by trusted components at resolution time and cannot be
+  forged by guest bytes — unlike SNI or HTTP Host, which the design forbids
+  authorizing credentials from.
+- The per-sandbox address pool: allocation on first resolution, stability
+  per name, and the never-recycle rule (a stale guest DNS cache must not be
+  able to steer one route's traffic into another route's credential).
+- The trusted ingress prefix (`AVISOR-DST <host> <port>`): why the gateway
+  may believe it (the guest cannot open a raw connection to the listener —
+  the egress policy refuses it — so every accepted connection arrived
+  through the Sentry's mapping path), and how the netstack guarantees the
+  prefix precedes all guest bytes even for non-blocking connects (flush
+  before send, "no room" until queued).
+- Byte-exact protocol plumbing: replaying the bytes read past the prefix
+  line into the TLS session (`PrefixedStream`), because the ClientHello can
+  arrive in the same segment.
+- Handshake framing: a terminator line (`END`) so a partial stream read can
+  never be mistaken for a complete route list.
+
+**Implementation tasks**
+- [x] Config: `transparent = true` mode switch; `synthetic_ip` demoted to
+      optional pool base (default `198.18.0.1`) and still implying the mode
+      for Milestone-2 compatibility; single-route and port-443 restrictions
+      dropped (hostname routes on any port).
+- [x] Gateway: `TRANSPARENT <base>` + `ROUTE <host> <port>`* + `END`
+      handshake; transparent ingress reads the bounded `AVISOR-DST` prefix,
+      selects the route from its own config, and replays leftover bytes
+      into TLS.
+- [x] Sentry: `SyntheticPool` (append-only name↔address map behind the
+      policy), pool-backed policy DNS (A per approved name, NODATA for
+      AAAA, NXDOMAIN otherwise), `tcp_target` returning the wire endpoint
+      plus the route's prefix, and port-dimension enforcement at connect.
+- [x] Netstack: `tcp_connect_start` accepts the prefix; `tcp_send_once`
+      flushes it before any guest byte (partial writes resume, close/abort
+      drop it).
+- [x] Verification: unit tests for pool stability, prefix construction,
+      EPERM boundaries, and DNS wire behavior; stage26's single-route test
+      passing unchanged on the new machinery; and
+      `tests/syscalls.rs::stage28_multi_route_transparent_egress` (two
+      hostnames, distinct pool addresses, per-route credentials observed at
+      the upstream, NXDOMAIN for unapproved names, EPERM for the listener
+      and unmapped ports, token hygiene).
+
+**Milestone:** ✅ **PASSED** (2026-12-06) — two approved hostnames share
+one transparent gateway with no proxy configuration and no configured
+synthetic address: each resolves to its own stable pool address, each
+route's upstream sees exactly its own credential, unapproved names do not
+resolve, connections to the gateway listener or to unmapped ports fail with
+`EPERM`, and `getpeername(2)` reports the synthetic peer.
+
+**Follow-up (not built):** DNS over TCP, IPv6 synthetic addresses,
+wildcard-free name sets only (exact hosts by design), shared-link
+authentication, managed-container lifecycle, and per-connection policy
+reload.
+
+**Study material**
+- `docs/design/https-egress-mediation.md` (Milestones 2–3) and RFC 2544
+  §8.1 (why 198.18.0.0/15 is safe to use as synthetic space)
+- Clash/sing-box "fake-ip" mode (the same DNS-to-mapping technique in a
+  consumer proxy) and HAProxy's PROXY protocol (the same trusted-prefix
+  idea between trusted hops)
+- smoltcp TCP socket states (where the prefix flush must hook)
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.
