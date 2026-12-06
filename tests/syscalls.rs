@@ -3650,7 +3650,9 @@ except socket.gaierror as error:
     assert error.errno == socket.EAI_NONAME, error
 else:
     raise AssertionError('unexpected DNS answer')
-resolver = ('10.203.1.1', 53)
+# Any UDP/53 destination is answered as policy DNS and no resolver override
+# is injected, so query a made-up external resolver address (TEST-NET-1).
+resolver = ('192.0.2.53', 53)
 question = bytes.fromhex('123401000001000000000000') + b'\x08upstream\x04test\x00\x00\x01\x00\x01'
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
     conn.settimeout(5)
@@ -3683,7 +3685,6 @@ for peer, kind in [
     (('10.203.1.1', 8443), socket.SOCK_STREAM),
     (('192.0.2.1', 443), socket.SOCK_STREAM),
     (('198.18.0.1', 444), socket.SOCK_STREAM),
-    (('192.0.2.53', 53), socket.SOCK_DGRAM),
     (('10.203.1.1', 443), socket.SOCK_DGRAM),
 ]:
     with socket.socket(socket.AF_INET, kind) as conn:
@@ -4046,6 +4047,16 @@ except socket.gaierror as error:
     assert error.errno == socket.EAI_NONAME, error
 else:
     raise AssertionError('unapproved name resolved')
+# Policy DNS owns any UDP/53 destination and no resolver override is
+# injected: ask a made-up resolver address for beta and expect the pool
+# answer, sourced from the address we queried.
+q = bytes.fromhex('123401000001000000000000') + b'\x04beta\x04test\x00\x00\x01\x00\x01'
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(5)
+    s.sendto(q, ('203.0.113.53', 53))
+    reply, source = s.recvfrom(512)
+    assert source == ('203.0.113.53', 53), source
+    assert reply[-4:] == socket.inet_aton(beta), reply
 with socket.create_connection((alpha, 443), timeout=5) as conn:
     assert conn.getpeername() == (alpha, 443), conn.getpeername()
 for peer in [(alpha, 444), ('10.205.0.1', 8443)]:

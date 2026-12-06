@@ -93,10 +93,10 @@ Guest application       Host-side gateway                  Upstream API
   rotation are follow-up work, not prerequisites for automatic injection.
 - If mediation is mandatory, enforce a default-deny guest egress policy on
   the workload-side boundary, allowing only the gateway and required
-  infrastructure such as the approved resolver. Cover IPv4 and IPv6 and
-  deny direct TCP, UDP/QUIC, and alternate resolver paths where not required.
-  Keep gateway-originated upstream traffic separate. Proxy variables alone
-  are configuration, not enforcement.
+  infrastructure. Cover IPv4 and IPv6 and deny direct TCP and UDP/QUIC;
+  guest DNS to any resolver address is answered locally as policy DNS
+  rather than forwarded. Keep gateway-originated upstream traffic separate.
+  Proxy variables alone are configuration, not enforcement.
 
 ### Milestone 2: Transparent Mediation
 
@@ -122,14 +122,16 @@ require administrator privileges once; neither Avisor nor the gateway needs
 to bind host UDP 53. Run only with a dedicated and isolated TAP. The source IP
 filter is not authentication on a shared link.
 
-In this mode Avisor replaces the guest's `/etc/resolv.conf` and removes
-proxy environment variables. The resolver looks like UDP port 53 on the
-gateway IP to the guest, but the Sentry answers in-process and queues the
-reply on the originating virtual socket. The query and reply never cross
-TAP. DNS returns one IPv4 A record, NODATA for AAAA on that name, and
-NXDOMAIN for unknown names. The same bounded queue drives `poll`,
-`FIONREAD`, and receives. The Sentry permits exactly the virtual resolver's
-UDP endpoint and maps only
+In this mode Avisor removes proxy environment variables and answers every
+guest UDP datagram to destination port 53 locally as policy DNS, whatever
+resolver address the guest's `/etc/resolv.conf` names — the Sentry's hook
+runs before routing, so no resolver override is injected and the query
+never crosses TAP. The reply is queued in-process on the originating
+virtual socket, sourced from the queried address so the guest's stub
+resolver accepts it as that server's answer. DNS returns one IPv4 A record,
+NODATA for AAAA on that name, and NXDOMAIN for unknown names. The same
+bounded queue drives `poll`, `FIONREAD`, and receives. The Sentry permits
+UDP/53 to any address (the destination is never dialed) and maps only
 `synthetic_ip:443` to the gateway TCP listener. The guest still sees the
 synthetic peer from `getpeername(2)`. Raw TLS enters the same HTTP validation
 and injection code as explicit CONNECT. Omitting `synthetic_ip` keeps
@@ -185,6 +187,12 @@ option, generalized from one static mapping to a per-sandbox pool:
   recycled to another name (the follow-up's anti-confusion rule); pool
   exhaustion answers NXDOMAIN rather than reusing. Unknown names remain
   NXDOMAIN; AAAA on an approved name remains NODATA.
+- **Address-independent interception.** Policy DNS matches on the UDP
+  destination port alone: any guest datagram to port 53 is answered
+  locally, whatever resolver address the guest's configuration names
+  (image-provided, host-inherited, or a loopback stub), so no
+  `/etc/resolv.conf` override is injected and explicit-server queries get
+  the same policy answers. The reply is sourced from the queried address.
 - **Route identity: a trusted prefix.** The gateway cannot infer the route
   from client bytes (SNI/Host are untrusted), so the Sentry tells it: after
   the mapped connection is established and before any guest byte, the

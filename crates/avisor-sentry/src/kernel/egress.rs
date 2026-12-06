@@ -24,6 +24,12 @@
 //! gateway as a trusted `AVISOR-DST` prefix written by the Sentry — never
 //! derived from guest bytes, per the design doc's rule that credentials are
 //! not authorized from untrusted SNI or Host.
+//!
+//! Policy DNS is address-independent: the datagram-send hook runs before
+//! routing, so any guest UDP datagram to destination port 53 is answered
+//! locally whatever resolver address the guest configured — no
+//! `/etc/resolv.conf` override is injected, and explicit-server queries
+//! (`dig @server`) get the same policy answers.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -39,7 +45,7 @@ pub enum EgressPolicy {
     /// TCP connections and every datagram send fail with `EPERM`.
     AllowOnly(Vec<(IpAddr, u16)>),
     /// Map guest connections to pooled synthetic addresses onto the gateway,
-    /// and serve policy DNS locally at the guest-visible resolver endpoint.
+    /// and answer every guest UDP/53 datagram locally as the policy DNS.
     Transparent(TransparentEgress),
 }
 
@@ -163,12 +169,18 @@ impl EgressPolicy {
         }
     }
 
-    /// Answer an already-authorized DNS datagram locally. The outer option
-    /// distinguishes a local DNS endpoint from a wire destination; an empty
-    /// inner option means the malformed query must be dropped, not forwarded.
-    pub(crate) fn dns_reply(&self, ip: IpAddr, port: u16, data: &[u8]) -> Option<Option<Vec<u8>>> {
+    /// Answer a guest DNS datagram locally. Every UDP destination port 53 is
+    /// the policy DNS, whatever address the guest's resolver configuration
+    /// names: the send path reaches this hook before routing, so the query
+    /// never leaves the sandbox and no `/etc/resolv.conf` override is
+    /// required. The outer option distinguishes a DNS datagram from a wire
+    /// destination; an empty inner option means the malformed query must be
+    /// dropped, not forwarded. The caller queues the reply from the *queried*
+    /// address, so the guest's stub resolver accepts it as that server's own
+    /// answer — the transparent DNS-proxy convention.
+    pub(crate) fn dns_reply(&self, _ip: IpAddr, port: u16, data: &[u8]) -> Option<Option<Vec<u8>>> {
         match self {
-            Self::Transparent(t) if ip == t.gateway.ip() && port == 53 => {
+            Self::Transparent(t) if port == 53 => {
                 Some(crate::policy_dns::answer(data, |name| t.resolve(name)))
             }
             _ => None,
@@ -176,11 +188,13 @@ impl EgressPolicy {
     }
 
     /// Authorize a guest datagram destination. `udp` distinguishes DNS-capable
-    /// sockets from ICMP; otherwise an ICMP port value could match the DNS rule.
-    pub fn check_datagram(&self, ip: IpAddr, port: u16, udp: bool) -> Result<(), i32> {
+    /// sockets from ICMP; otherwise an ICMP id of 53 could match the DNS rule.
+    /// UDP/53 is authorized on any address because `dns_reply` answers it
+    /// locally — the destination is never dialed, so this grants no reach.
+    pub fn check_datagram(&self, _ip: IpAddr, port: u16, udp: bool) -> Result<(), i32> {
         match self {
             Self::Open => Ok(()),
-            Self::Transparent(t) if udp && port == 53 && ip == t.gateway.ip() => Ok(()),
+            Self::Transparent(_) if udp && port == 53 => Ok(()),
             _ => Err(avisor_abi::errno::EPERM),
         }
     }
@@ -263,22 +277,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dns_answers_allocate_from_the_pool() {
-        let policy = transparent();
-        // Hand-built query for a.test A (12-byte header + labels + qtype/qclass).
+    /// A hand-built DNS query for `name` (12-byte header + labels + qtype/qclass).
+    fn query(name: &str) -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        for label in ["a", "test"] {
+        for label in name.split('.') {
             q.push(label.len() as u8);
             q.extend_from_slice(label.as_bytes());
         }
         q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        q
+    }
+
+    #[test]
+    fn dns_answers_allocate_from_the_pool() {
+        let policy = transparent();
         let reply = policy
-            .dns_reply("10.0.0.1".parse().unwrap(), 53, &q)
-            .expect("dns endpoint")
+            .dns_reply("10.0.0.1".parse().unwrap(), 53, &query("a.test"))
+            .expect("policy DNS")
             .expect("well-formed");
         assert_eq!(&reply[reply.len() - 4..], &[198, 18, 0, 1]);
         // The allocation is visible to the connect path.
         assert!(policy.tcp_target(Ipv4Addr::new(198, 18, 0, 1).into(), 443).is_ok());
+    }
+
+    #[test]
+    fn policy_dns_owns_udp_53_on_any_address() {
+        let policy = transparent();
+        // Whatever resolver address the guest configured — public, private,
+        // or a loopback stub, in either family — the answer comes from the
+        // pool and the datagram is authorized.
+        for addr in ["192.0.2.53", "8.8.8.8", "127.0.0.53", "2001:db8::53"] {
+            let reply = policy
+                .dns_reply(addr.parse().unwrap(), 53, &query("a.test"))
+                .unwrap_or_else(|| panic!("{addr}:53 must be the policy DNS"))
+                .expect("well-formed");
+            assert_eq!(&reply[reply.len() - 4..], &[198, 18, 0, 1]);
+            assert!(policy.check_datagram(addr.parse().unwrap(), 53, true).is_ok());
+        }
+        // Only UDP/53 is DNS: other ports and non-UDP sockets stay denied.
+        assert!(policy.dns_reply("8.8.8.8".parse().unwrap(), 54, &query("a.test")).is_none());
+        assert_eq!(
+            policy.check_datagram("8.8.8.8".parse().unwrap(), 54, true),
+            Err(avisor_abi::errno::EPERM)
+        );
+        assert_eq!(
+            policy.check_datagram("8.8.8.8".parse().unwrap(), 53, false),
+            Err(avisor_abi::errno::EPERM)
+        );
     }
 }

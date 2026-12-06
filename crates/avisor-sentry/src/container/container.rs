@@ -278,13 +278,12 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         point: "etc/hosts".into(),
         content: Arc::new(hosts_file(&identity.hostname).into_bytes()),
     });
+    // No resolver override for transparent egress: the Sentry answers any
+    // guest UDP/53 datagram locally (kernel/egress.rs) whatever nameserver
+    // this file names, so the host configuration keeps working unchanged.
     mounts.push(MountPlan::BindFile {
         point: "etc/resolv.conf".into(),
-        content: if let (Some(_), Some(gateway)) = (&transparent, gateway) {
-            Arc::new(format!("nameserver {}\n", gateway.ip()).into_bytes())
-        } else {
-            resolv_conf()
-        },
+        content: resolv_conf(),
     });
     // Stage 26: the egress gateway's public CA certificate, injected at the
     // guest trust path the CLI negotiated (the private key never leaves the
