@@ -284,7 +284,12 @@ The concrete decisions taken, beyond what the sections above prescribe:
   dependency), optional `path_prefix`, and an `allow_addr` CIDR list that
   resolved upstream addresses must satisfy (mandatory for hostname
   upstreams — the SSRF guard). Configuration is a hand-rolled line format
-  (`--egress FILE`); unknown keys are fatal.
+  (`--egress FILE`); unknown keys are fatal. Route keys may be hoisted
+  before the first `[[route]]` as shared defaults (e.g. `port`, `upstream`,
+  `upstream_ca`, `mode`, `script`, `allow_addr`); a route-level value
+  overrides the default, `allow_addr` replaces the default list wholesale,
+  and `secret NAME` overrides by name — `host` is the only key that must be
+  written per route.
 - **Injection.** `inject` strips every existing copy of the configured
   header and sets exactly one; `replace` requires every copy to carry the
   configured placeholder and substitutes it, rejecting anything else with

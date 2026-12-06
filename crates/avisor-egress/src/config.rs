@@ -31,6 +31,15 @@
 //! injection (`inject`/`replace`) or a sandboxed Lua policy hook
 //! (`script`, with repeatable `secret NAME = /path` entries; see
 //! `docs/design/egress-scripting.md`).
+//!
+//! Route keys shared by every route may be hoisted before the first
+//! `[[route]]` line as defaults; a route-level value overrides its default.
+//! `host` is the exception — it is the route's identity and must be written
+//! per route. `allow_addr` overrides wholesale (a route can *narrow* its
+//! SSRF policy, not just widen it), while `secret NAME` overrides by name
+//! and otherwise merges. For example, `port`, `upstream`, `upstream_ca`,
+//! `mode`, `script`, and `allow_addr` can be written once above two
+//! `[[route]]` sections that each declare only `host` and their own secret.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -168,6 +177,25 @@ fn ip_to_u128(ip: IpAddr) -> u128 {
     }
 }
 
+/// Merge route-local secrets over top-level defaults: a route's
+/// `secret NAME` overrides a same-named default (in place), and new names
+/// are appended after the inherited ones. This keeps the per-route secret
+/// set declarative while still letting a route swap the credential file for
+/// its own token.
+fn merge_secrets(
+    defaults: &[(String, PathBuf)],
+    local: &[(String, PathBuf)],
+) -> Vec<(String, PathBuf)> {
+    let mut merged = defaults.to_vec();
+    for (name, path) in local {
+        match merged.iter_mut().find(|(n, _)| n == name) {
+            Some((_, slot)) => *slot = path.clone(),
+            None => merged.push((name.clone(), path.clone())),
+        }
+    }
+    merged
+}
+
 impl Config {
     /// Parse and validate the whole configuration; every error is fatal.
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -176,6 +204,9 @@ impl Config {
         let mut synthetic_ip: Option<Ipv4Addr> = None;
         let mut ca_cert: Option<PathBuf> = None;
         let mut ca_key: Option<PathBuf> = None;
+        // Route keys written before the first `[[route]]` become defaults
+        // that every route inherits unless it overrides them.
+        let mut defaults = RouteBuilder::default();
         let mut routes: Vec<RouteBuilder> = Vec::new();
         let mut current: Option<RouteBuilder> = None;
 
@@ -224,7 +255,12 @@ impl Config {
                             value.parse().map_err(|error| err(format!("synthetic_ip: {error}")))?,
                         );
                     }
-                    other => return Err(err(format!("unknown key {other:?}"))),
+                    // `host` is the route identity and must be written per
+                    // route; every other route key may sit here as a default.
+                    "host" => {
+                        return Err(err("`host` must be set inside a [[route]] section".into()));
+                    }
+                    other => defaults.set(other, value).map_err(err)?,
                 }
             }
         }
@@ -244,7 +280,7 @@ impl Config {
         let routes = routes
             .into_iter()
             .enumerate()
-            .map(|(i, r)| r.finish(i))
+            .map(|(i, r)| r.finish(i, &defaults))
             .collect::<Result<Vec<_>, _>>()?;
         // Transparent mode: `transparent = true` selects it and `synthetic_ip`
         // overrides the pool base; a bare `synthetic_ip` still implies the
@@ -357,89 +393,116 @@ impl RouteBuilder {
         Ok(())
     }
 
-    fn finish(self, index: usize) -> Result<Route, String> {
+    fn finish(self, index: usize, defaults: &RouteBuilder) -> Result<Route, String> {
         let err = |msg: String| format!("route #{index}: {msg}");
-        let host = self.host.ok_or_else(|| err("missing `host`".into()))?;
-        let port = self.port.ok_or_else(|| err("missing `port`".into()))?;
-        let upstream = self
-            .upstream
+        let RouteBuilder {
+            host,
+            port,
+            upstream,
+            upstream_name,
+            upstream_ca,
+            header,
+            mode,
+            token_file,
+            placeholder,
+            script,
+            secrets,
+            path_prefix,
+            allow_addr,
+        } = self;
+
+        // Route-local values win; unset fields inherit the top-level defaults
+        // so shared scaffolding (port, upstream, CA, mode, script, CIDRs,
+        // secrets) is written once instead of repeated per route.
+        let host = host.ok_or_else(|| err("missing `host`".into()))?;
+        let port = port
+            .or(defaults.port)
+            .ok_or_else(|| err("missing `port`".into()))?;
+        let upstream = upstream
+            .or_else(|| defaults.upstream.clone())
             .ok_or_else(|| err("missing `upstream`".into()))?;
         // The dial target must parse as host:port; resolution happens per
         // connection, but a malformed literal is a startup error.
         if upstream.rsplit_once(':').is_none() {
             return Err(err(format!("upstream {upstream:?}: expected host:port")));
         }
-        let upstream_ca = self
-            .upstream_ca
+        let upstream_ca = upstream_ca
+            .or_else(|| defaults.upstream_ca.clone())
             .ok_or_else(|| err("missing `upstream_ca`".into()))?;
+        let header = header.or_else(|| defaults.header.clone());
+        let token_file = token_file.or_else(|| defaults.token_file.clone());
+        let placeholder = placeholder.or_else(|| defaults.placeholder.clone());
+        let script = script.or_else(|| defaults.script.clone());
+        let mode = mode.or_else(|| defaults.mode.clone());
+        let path_prefix = path_prefix.or_else(|| defaults.path_prefix.clone());
+        // `allow_addr` has replace semantics: a route-local CIDR list replaces
+        // the defaults wholesale, so a route can *narrow* its upstream policy
+        // (the SSRF guard) rather than only widen it.
+        let allow_addr = if allow_addr.is_empty() {
+            defaults.allow_addr.clone()
+        } else {
+            allow_addr
+        };
+        let secrets = merge_secrets(&defaults.secrets, &secrets);
+
         // Mode-specific keys are strict in both directions: a key that the
         // chosen mode ignores is a misread credential route, i.e. a security
         // bug, so it is refused rather than silently dropped.
-        let header = || {
-            self.header
-                .clone()
-                .ok_or_else(|| err("missing `header`".into()))
-                .and_then(|header| {
-                    if header
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    {
-                        Ok(header)
-                    } else {
-                        Err(err(format!("header {header:?}: invalid name")))
-                    }
-                })
-        };
-        let token_file = || {
-            self.token_file
-                .clone()
-                .ok_or_else(|| err("missing `token_file`".into()))
-        };
-        let reject_foreign = |script_mode: bool| -> Result<(), String> {
-            if script_mode {
-                if self.header.is_some() || self.token_file.is_some() || self.placeholder.is_some() {
-                    return Err(err(
-                        "script mode takes no header/token_file/placeholder".into(),
-                    ));
-                }
-            } else if self.script.is_some() || !self.secrets.is_empty() {
-                return Err(err("script/secret need `mode = script`".into()));
-            }
-            Ok(())
-        };
-        let mode = match self.mode.as_deref() {
+        let mode = match mode.as_deref() {
             Some("inject") => {
-                reject_foreign(false)?;
-                Mode::Inject {
-                    header: header()?,
-                    token_file: token_file()?,
+                if script.is_some() || !secrets.is_empty() {
+                    return Err(err("script/secret need `mode = script`".into()));
                 }
+                let header = header
+                    .clone()
+                    .ok_or_else(|| err("missing `header`".into()))?;
+                if !header
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err(err(format!("header {header:?}: invalid name")));
+                }
+                let token_file = token_file
+                    .clone()
+                    .ok_or_else(|| err("missing `token_file`".into()))?;
+                Mode::Inject { header, token_file }
             }
             Some("replace") => {
-                reject_foreign(false)?;
-                let placeholder = self
-                    .placeholder
+                if script.is_some() || !secrets.is_empty() {
+                    return Err(err("script/secret need `mode = script`".into()));
+                }
+                let header = header
                     .clone()
+                    .ok_or_else(|| err("missing `header`".into()))?;
+                if !header
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err(err(format!("header {header:?}: invalid name")));
+                }
+                let placeholder = placeholder
                     .ok_or_else(|| err("replace mode needs `placeholder`".into()))?;
                 if placeholder.is_empty() {
                     return Err(err("placeholder must not be empty".into()));
                 }
+                let token_file = token_file
+                    .clone()
+                    .ok_or_else(|| err("missing `token_file`".into()))?;
                 Mode::Replace {
-                    header: header()?,
+                    header,
                     placeholder,
-                    token_file: token_file()?,
+                    token_file,
                 }
             }
             Some("script") => {
-                reject_foreign(true)?;
-                let script = self
-                    .script
-                    .clone()
-                    .ok_or_else(|| err("script mode needs `script`".into()))?;
-                Mode::Script {
-                    script,
-                    secrets: self.secrets.clone(),
+                if header.is_some() || token_file.is_some() || placeholder.is_some() {
+                    return Err(err(
+                        "script mode takes no header/token_file/placeholder".into(),
+                    ));
                 }
+                let script = script
+                    .ok_or_else(|| err("script mode needs `script`".into()))?;
+                Mode::Script { script, secrets }
             }
             other => {
                 return Err(err(format!(
@@ -447,18 +510,20 @@ impl RouteBuilder {
                 )));
             }
         };
-        let path_prefix = self.path_prefix.unwrap_or_else(|| "/".into());
+        let path_prefix = path_prefix.unwrap_or_else(|| "/".into());
         if !path_prefix.starts_with('/') {
             return Err(err(format!("path_prefix {path_prefix:?}: must start with /")));
         }
-        let upstream_name = self.upstream_name.unwrap_or_else(|| host.clone());
+        let upstream_name = upstream_name
+            .or_else(|| defaults.upstream_name.clone())
+            .unwrap_or_else(|| host.clone());
         // SSRF guard: a hostname upstream without an address policy would
         // let DNS steer the gateway anywhere; refuse it at startup.
         let is_ip_literal = upstream
             .rsplit_once(':')
             .map(|(h, _)| h.parse::<IpAddr>().is_ok())
             .unwrap_or(false);
-        if !is_ip_literal && self.allow_addr.is_empty() {
+        if !is_ip_literal && allow_addr.is_empty() {
             return Err(err(format!(
                 "hostname upstream {upstream:?} requires allow_addr"
             )));
@@ -471,7 +536,7 @@ impl RouteBuilder {
             upstream_ca,
             mode,
             path_prefix,
-            allow_addr: self.allow_addr,
+            allow_addr,
         })
     }
 }
@@ -606,5 +671,98 @@ secret tenant_key = /tmp/tenant
         // Host bits are masked off at parse time.
         let sloppy = IpNet::parse("203.0.113.77/24").unwrap();
         assert_eq!(sloppy.addr, "203.0.113.0".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn top_level_defaults_are_inherited_and_overridable() {
+        // Everything shared sits above the first `[[route]]`; each route then
+        // declares only its identity and the bits that differ (its secret).
+        let text = "\
+listen = 10.0.0.1:8443
+port = 443
+upstream = 127.0.0.1:9443
+upstream_ca = /tmp/roots.pem
+mode = script
+script = /tmp/policy.lua
+secret api_token = /tmp/token
+allow_addr = 127.0.0.0/8
+
+[[route]]
+host = demo.test
+
+[[route]]
+host = demo2.test
+secret api_token = /tmp/token2
+allow_addr = 10.0.0.0/8
+";
+        let config = Config::parse(text).expect("parse");
+        assert_eq!(config.routes.len(), 2);
+
+        let demo = &config.routes[0];
+        assert_eq!(demo.host, "demo.test");
+        assert_eq!(demo.port, 443);
+        assert_eq!(demo.upstream, "127.0.0.1:9443");
+        assert_eq!(demo.upstream_name, "demo.test");
+        assert_eq!(demo.path_prefix, "/");
+        assert_eq!(demo.allow_addr, vec![IpNet::parse("127.0.0.0/8").unwrap()]);
+        let Mode::Script { script, secrets } = &demo.mode else {
+            panic!("expected script mode");
+        };
+        assert_eq!(script, &PathBuf::from("/tmp/policy.lua"));
+        assert_eq!(
+            secrets,
+            &[("api_token".to_string(), PathBuf::from("/tmp/token"))]
+        );
+
+        let demo2 = &config.routes[1];
+        assert_eq!(demo2.host, "demo2.test");
+        assert_eq!(demo2.port, 443);
+        assert_eq!(demo2.upstream, "127.0.0.1:9443");
+        assert_eq!(demo2.upstream_name, "demo2.test");
+        // A route-local allow_addr replaces the default wholesale.
+        assert_eq!(demo2.allow_addr, vec![IpNet::parse("10.0.0.0/8").unwrap()]);
+        let Mode::Script { script, secrets } = &demo2.mode else {
+            panic!("expected script mode");
+        };
+        assert_eq!(script, &PathBuf::from("/tmp/policy.lua"));
+        // The route-level secret overrides the same-named default.
+        assert_eq!(
+            secrets,
+            &[("api_token".to_string(), PathBuf::from("/tmp/token2"))]
+        );
+    }
+
+    #[test]
+    fn route_scalar_keys_override_defaults() {
+        let text = "\
+listen = 10.0.0.1:8443
+port = 443
+upstream = 127.0.0.1:9443
+upstream_ca = /tmp/roots.pem
+header = X-Api-Key
+mode = inject
+token_file = /tmp/token
+
+[[route]]
+host = a.test
+
+[[route]]
+host = b.test
+port = 8443
+upstream = 127.0.0.1:9999
+";
+        let config = Config::parse(text).expect("parse");
+        let a = &config.routes[0];
+        assert_eq!((a.port, a.upstream.as_str()), (443, "127.0.0.1:9443"));
+        assert!(matches!(a.mode, Mode::Inject { .. }));
+        let b = &config.routes[1];
+        assert_eq!((b.port, b.upstream.as_str()), (8443, "127.0.0.1:9999"));
+        assert!(matches!(b.mode, Mode::Inject { .. }));
+    }
+
+    #[test]
+    fn host_must_be_written_per_route() {
+        let text = "listen = 10.0.0.1:8443\nhost = a.test\n";
+        assert!(Config::parse(text).is_err());
     }
 }

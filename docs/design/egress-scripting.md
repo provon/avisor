@@ -74,6 +74,9 @@ secret tenant_key = /run/avisor/tenant-key
 - `header`, `token_file`, and `placeholder` are inject/replace keys and are
   rejected in script mode (and vice versa) — a misread credential route is a
   security bug, so the parser stays strict.
+- Any route key except `host` may be hoisted above the first `[[route]]` as
+  a shared default; per-route values override, `allow_addr` replaces the
+  default list, and `secret NAME` overrides by name.
 
 ### The hook contract
 
