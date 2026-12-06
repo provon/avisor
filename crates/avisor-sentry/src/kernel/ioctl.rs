@@ -265,7 +265,8 @@ pub async fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) ->
 
 /// Socket ioctls: `FIONBIO` mirrors the flag into the slot status (and the
 /// socket entry, which carries its own copy — see `sys_fcntl`), `FIOASYNC`
-/// is a documented no-op, `FIONREAD` reports the TCP receive queue.
+/// is a documented no-op, `FIONREAD` reports the TCP receive queue or the
+/// size of the next UDP datagram.
 fn socket_ioctl(
     k: &Kernel,
     t: &Task,
@@ -296,12 +297,16 @@ fn socket_ioctl(
             Response::ReturnValue(0)
         }
         FIOASYNC => Response::ReturnValue(0),
-        FIONREAD if entry.kind == crate::fs::SockKind::Tcp => {
+        FIONREAD if matches!(entry.kind, crate::fs::SockKind::Tcp | crate::fs::SockKind::Udp) => {
             let mut net = k.net.lock().unwrap();
             let Some(ns) = net.as_mut() else {
                 return Response::ReturnErrno(errno::EBADF);
             };
-            let pending = ns.tcp_recv_queue(entry.handle) as i32;
+            let pending = if entry.kind == crate::fs::SockKind::Udp {
+                ns.udp_recv_queue(entry.handle)
+            } else {
+                ns.tcp_recv_queue(entry.handle)
+            } as i32;
             write_i32(t, arg, pending)
         }
         _ => Response::ReturnErrno(errno::ENOTTY),

@@ -311,19 +311,31 @@ fn run_prepared(parsed: ParsedContainer) -> io::Result<ExitCode> {
     let mut spec = parsed.spec;
     let _egress = match &spec.egress {
         Some(config) => {
-            let handle = avisor_sentry::egress_spawn::spawn(config)?;
+            let tap_guest = spec.net.as_ref().and_then(|net| {
+                if net.backend != avisor_netstack::Backend::Tap {
+                    return None;
+                }
+                net.addresses.iter().find_map(|address| match address.ip {
+                    std::net::IpAddr::V4(ip) => Some(ip),
+                    std::net::IpAddr::V6(_) => None,
+                })
+            });
+            let handle = avisor_sentry::egress_spawn::spawn(config, tap_guest)?;
             spec.trust_ca = Some((
                 "/etc/ssl/certs/avisor-egress-ca.pem".to_string(),
                 std::sync::Arc::new(handle.ca_pem.clone()),
             ));
             spec.egress_allow = Some((handle.listen.ip(), handle.listen.port()));
+            spec.egress_transparent = handle.transparent.clone();
             // Seed the proxy variables so clients that honor them need no
             // manual `--env`: the gateway address is only known after the
             // handshake. A user-supplied value always wins.
-            let proxy_url = format!("http://{}:{}", handle.listen.ip(), handle.listen.port());
-            for key in ["https_proxy", "HTTPS_PROXY"] {
-                if !spec.env.iter().any(|kv| kv.starts_with(&format!("{key}="))) {
-                    spec.env.push(format!("{key}={proxy_url}"));
+            if handle.transparent.is_none() {
+                let proxy_url = format!("http://{}", handle.listen);
+                for key in ["https_proxy", "HTTPS_PROXY"] {
+                    if !spec.env.iter().any(|kv| kv.starts_with(&format!("{key}="))) {
+                        spec.env.push(format!("{key}={proxy_url}"));
+                    }
                 }
             }
             Some(handle)

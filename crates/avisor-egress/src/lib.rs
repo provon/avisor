@@ -50,6 +50,7 @@ pub mod inject;
 pub mod proxy;
 
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::Path;
 
@@ -65,11 +66,13 @@ const HANDSHAKE_MAGIC: &str = "AVISOR-EGRESS 1";
 /// then serves connections forever. A watchdog thread reads the socket; when
 /// the supervisor closes it (sandbox teardown), the process exits — the same
 /// EOF-driven lifecycle as the Gofer's 9P socket.
+/// `guest` is the expected peer on the dedicated TAP for transparent TLS;
+/// startup fails if transparent mode is configured without it.
 ///
 /// Returns a process exit code only on startup failure (the parent reports
 /// it); on success it never returns.
-pub fn serve(socket_fd: RawFd, config_path: &Path) -> i32 {
-    match run(socket_fd, config_path) {
+pub fn serve(socket_fd: RawFd, config_path: &Path, guest: Option<Ipv4Addr>) -> i32 {
+    match run(socket_fd, config_path, guest) {
         Ok(never) => match never {},
         Err(error) => {
             eprintln!("[avisor-egress] startup failed: {error}");
@@ -79,7 +82,11 @@ pub fn serve(socket_fd: RawFd, config_path: &Path) -> i32 {
 }
 
 /// The gateway's fallible startup; the infallible accept loop follows.
-fn run(socket_fd: RawFd, config_path: &Path) -> Result<std::convert::Infallible, String> {
+fn run(
+    socket_fd: RawFd,
+    config_path: &Path,
+    guest: Option<Ipv4Addr>,
+) -> Result<std::convert::Infallible, String> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| format!("read {}: {e}", config_path.display()))?;
     let config = config::Config::parse(&text)?;
@@ -89,6 +96,17 @@ fn run(socket_fd: RawFd, config_path: &Path) -> Result<std::convert::Infallible,
     let listen_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?;
+    let synthetic_ip = config.synthetic_ip;
+    let transparent = if let Some(address) = synthetic_ip {
+        let guest = guest.ok_or("transparent egress needs a dedicated TAP with a guest IPv4 address")?;
+        if address == guest || listen_addr.ip() == std::net::IpAddr::V4(guest) {
+            return Err("guest IPv4 must differ from both egress addresses".into());
+        }
+        Some((guest, config.routes[0].host.clone(), address))
+    } else {
+        None
+    };
+    let context = proxy::Context::new(config, authority)?;
 
     // The supervisor waits for exactly this handshake before it materializes
     // the guest's trust configuration; only the PUBLIC certificate crosses.
@@ -99,9 +117,14 @@ fn run(socket_fd: RawFd, config_path: &Path) -> Result<std::convert::Infallible,
     hello.push_str(HANDSHAKE_MAGIC);
     hello.push('\n');
     hello.push_str("CA-PEM-BEGIN\n");
-    hello.push_str(&authority.ca_pem());
+    hello.push_str(&context.ca_pem());
     hello.push_str("CA-PEM-END\n");
     hello.push_str(&format!("LISTEN {listen_addr}\n"));
+    if let Some((_, ref host, address)) = transparent {
+        hello.push_str(&format!("SYNTHETIC {address} {host}\n"));
+    } else {
+        hello.push_str("EXPLICIT\n");
+    }
     socket
         .write_all(hello.as_bytes())
         .map_err(|e| format!("handshake write: {e}"))?;
@@ -119,10 +142,9 @@ fn run(socket_fd: RawFd, config_path: &Path) -> Result<std::convert::Infallible,
         }
     });
 
-    let context = proxy::Context::new(config, authority)?;
     // The accept loop never returns (teardown is the watchdog's process
     // exit); `!` coerces to this function's Result tail.
-    proxy::accept_loop(listener, context)
+    proxy::accept_loop(listener, context, transparent.map(|(guest, _, _)| guest))
 }
 
 #[cfg(test)]

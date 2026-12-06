@@ -1245,6 +1245,13 @@ authorities, wrong placeholders, and direct egress fail without a
 credential-bearing upstream request; redirects are relayed, not followed;
 the token appears in neither the guest environment nor the gateway logs.
 
+**Follow-up:** a single-route transparent mode uses in-Sentry policy DNS
+and an exact TCP destination mapping over a dedicated TAP. Applications can
+keep their URLs without proxy environment variables. DNS does not bind a
+host port, so a preconfigured user-owned TAP supports rootless launch. See
+[`docs/design/https-egress-mediation.md`](design/https-egress-mediation.md#milestone-2-transparent-mediation)
+for setup and limitations.
+
 **Study material**
 - `man 2 connect`, RFC 9112 (HTTP/1.1 messaging), RFC 8446 (TLS 1.3)
 - OpenShell `crates/openshell-supervisor-network/src/l7/` (the reference

@@ -29,13 +29,16 @@
 //! the design doc's "configured upstream identities, not a caller-selected
 //! dial target" rule.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 /// A parsed gateway configuration.
 pub struct Config {
     /// Host-side address the proxy listens on (the veth/tap host address).
     pub listen: SocketAddr,
+    /// Guest-visible HTTPS address. When set, the Sentry serves virtual
+    /// policy DNS and the gateway accepts TLS directly instead of CONNECT.
+    pub synthetic_ip: Option<Ipv4Addr>,
     /// CA provisioning: ephemeral per-run, or loaded from files.
     pub ca: CaSource,
     /// Admitted routes; at least one is required.
@@ -153,6 +156,7 @@ impl Config {
     /// Parse and validate the whole configuration; every error is fatal.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut listen: Option<SocketAddr> = None;
+        let mut synthetic_ip: Option<Ipv4Addr> = None;
         let mut ca_cert: Option<PathBuf> = None;
         let mut ca_key: Option<PathBuf> = None;
         let mut routes: Vec<RouteBuilder> = Vec::new();
@@ -188,6 +192,14 @@ impl Config {
                     }
                     "ca_cert" => ca_cert = Some(PathBuf::from(value)),
                     "ca_key" => ca_key = Some(PathBuf::from(value)),
+                    "synthetic_ip" => {
+                        if synthetic_ip.is_some() {
+                            return Err(err("duplicate synthetic_ip".into()));
+                        }
+                        synthetic_ip = Some(
+                            value.parse().map_err(|error| err(format!("synthetic_ip: {error}")))?,
+                        );
+                    }
                     other => return Err(err(format!("unknown key {other:?}"))),
                 }
             }
@@ -210,7 +222,25 @@ impl Config {
             .enumerate()
             .map(|(i, r)| r.finish(i))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { listen, ca, routes })
+        if let Some(address) = synthetic_ip {
+            if !matches!(listen.ip(), IpAddr::V4(ip) if !ip.is_unspecified()
+                && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast() && ip != address)
+                || address.octets()[0] != 198
+                || !(18..=19).contains(&address.octets()[1])
+            {
+                return Err("transparent mode requires a concrete IPv4 listener and a distinct synthetic_ip in 198.18.0.0/15".into());
+            }
+            if routes.len() != 1 || routes[0].port != 443 || !valid_name(&routes[0].host)
+            {
+                return Err("transparent mode requires one DNS hostname route on port 443".into());
+            }
+        }
+        Ok(Self {
+            listen,
+            synthetic_ip,
+            ca,
+            routes,
+        })
     }
 
     /// Find the route admitting exactly `host:port` (host case-insensitive).
@@ -219,6 +249,19 @@ impl Config {
             .iter()
             .find(|r| r.port == port && r.host.eq_ignore_ascii_case(host))
     }
+}
+
+/// Validate a DNS route hostname before sending it over the line protocol.
+fn valid_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.parse::<IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 /// Accumulator for one `[[route]]` section before validation.

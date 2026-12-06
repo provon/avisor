@@ -139,6 +139,9 @@ pub struct ContainerSpec {
     /// The gateway's listen address — the only destination the guest's
     /// egress policy permits (Stage 26; filled from the gateway handshake).
     pub egress_allow: Option<(std::net::IpAddr, u16)>,
+    /// Synthetic HTTPS address and hostname reported by a transparent gateway.
+    /// Requires `egress_allow`; preparation installs its policy DNS resolver.
+    pub egress_transparent: Option<(std::net::Ipv4Addr, String)>,
 }
 
 /// The materialized container environment: a validated spec plus everything
@@ -242,6 +245,21 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         envp.retain(|e| !e.starts_with(&format!("{key}=")));
         envp.push(kv.clone());
     }
+    let gateway = spec.egress_allow.map(|(ip, port)| std::net::SocketAddr::new(ip, port));
+    let transparent = spec.egress_transparent;
+    if transparent.is_some() {
+        if !gateway.is_some_and(|addr| addr.is_ipv4()) {
+            return Err(bad("transparent egress requires an IPv4 gateway".into()));
+        }
+        // Inherited proxy settings must not defeat transparent DNS routing.
+        envp.retain(|entry| {
+            !entry.split_once('=').is_some_and(|(key, _)| {
+                ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+                    .iter()
+                    .any(|proxy| key.eq_ignore_ascii_case(proxy))
+            })
+        });
+    }
 
     // The mount plan: user tmpfs mounts first, then the /etc files (kiri's
     // write_etc_files), then masks. Later entries win in the VFS only by
@@ -260,7 +278,11 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
     });
     mounts.push(MountPlan::BindFile {
         point: "etc/resolv.conf".into(),
-        content: resolv_conf(),
+        content: if let (Some(_), Some(gateway)) = (&transparent, gateway) {
+            Arc::new(format!("nameserver {}\n", gateway.ip()).into_bytes())
+        } else {
+            resolv_conf()
+        },
     });
     // Stage 26: the egress gateway's public CA certificate, injected at the
     // guest trust path the CLI negotiated (the private key never leaves the
@@ -330,9 +352,14 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         net: spec.net.clone(),
         // Stage 26: with a gateway configured, the guest may reach only the
         // gateway; without one, egress stays open (pre-Stage-26 behavior).
-        egress: match spec.egress_allow {
-            Some(addr) => crate::egress::EgressPolicy::AllowOnly(vec![addr]),
-            None => crate::egress::EgressPolicy::Open,
+        egress: match (gateway, transparent) {
+            (Some(gateway), Some((synthetic, hostname))) => crate::egress::EgressPolicy::Transparent {
+                synthetic,
+                gateway,
+                hostname,
+            },
+            (Some(addr), None) => crate::egress::EgressPolicy::AllowOnly(vec![(addr.ip(), addr.port())]),
+            (None, _) => crate::egress::EgressPolicy::Open,
         },
     })
 }

@@ -148,9 +148,11 @@ is appended to the rootfs's system bundle.
   is follow-up work, as the design doc anticipates.
 - **Managed containers** (`avisor create`) do not yet spawn the gateway;
   the shim-side wiring is the same three-line pattern and is follow-up.
-- **No transparent mediation** (Milestone 2): clients that cannot
-  configure a proxy are not yet served; the policy-DNS design is recorded
-  in the design doc.
+- **Transparent mode is single-route and IPv4-only.** The `synthetic_ip`
+  gateway option enables in-Sentry policy DNS on virtual UDP 53 and direct
+  TLS over a dedicated TAP. With a user-owned TAP the launch needs no `sudo`.
+  DNS over TCP, shared links, and managed containers are not supported.
+  See the design document for configuration and usage.
 - The gateway is a boundary for *credential injection*, not a
   data-loss-prevention system: a trusted upstream could reflect the
   credential in a response body, and response redaction is out of scope.

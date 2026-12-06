@@ -1385,7 +1385,7 @@ impl Kernel {
             SockKind::Udp => {
                 // Stage 26: default-deny egress — datagram destinations
                 // outside the policy fail before any netstack work.
-                if let Err(e) = self.egress.check_datagram(sa.ip) {
+                if let Err(e) = self.egress.check_datagram(sa.ip, sa.port, true) {
                     return Ok(Response::ReturnErrno(e));
                 }
                 // Linux implicitly binds a fresh UDP socket during connect,
@@ -1406,7 +1406,7 @@ impl Kernel {
                 Ok(Response::ReturnValue(0))
             }
             SockKind::Icmp | SockKind::RawIcmp => {
-                if let Err(e) = self.egress.check_datagram(sa.ip) {
+                if let Err(e) = self.egress.check_datagram(sa.ip, sa.port, false) {
                     return Ok(Response::ReturnErrno(e));
                 }
                 entry.peer = Some(sa);
@@ -1414,9 +1414,10 @@ impl Kernel {
                 Ok(Response::ReturnValue(0))
             }
             SockKind::Tcp => {
-                if let Err(e) = self.egress.check_tcp(sa.ip, sa.port) {
-                    return Ok(Response::ReturnErrno(e));
-                }
+                let target = match self.egress.tcp_target(sa.ip, sa.port) {
+                    Ok(target) => target,
+                    Err(error) => return Ok(Response::ReturnErrno(error)),
+                };
                 match entry.state {
                     SockState::Connecting => {
                         return Ok(Response::ReturnErrno(libc::EALREADY));
@@ -1433,9 +1434,12 @@ impl Kernel {
                 let Some(ns) = net.as_mut() else {
                     return Ok(Response::ReturnErrno(errno::EAFNOSUPPORT));
                 };
-                if let Err(error) = ns.tcp_connect_start(handle, sa.ip, sa.port) {
+                if let Err(error) = ns.tcp_connect_start(handle, target.ip(), target.port()) {
                     return Ok(Response::ReturnErrno(error));
                 }
+                // Keep the logical destination for getpeername without
+                // changing the reactor's ownership of TCP handshake state.
+                entry.peer = (target.ip() != sa.ip || target.port() != sa.port).then_some(sa);
                 entry.state = SockState::Connecting;
                 trace!("connect(fd={fd}, {sa:?}) -> handshake started");
                 drop(net);
@@ -2312,7 +2316,11 @@ impl Kernel {
         // fails before any payload reaches the netstack. TCP sends carry no
         // destination here (connect-time check covers them).
         if let Some(dest) = destination
-            && let Err(e) = self.egress.check_datagram(dest.ip)
+            && let Err(e) = self.egress.check_datagram(
+                dest.ip,
+                dest.port,
+                identity.kind == SockKind::Udp,
+            )
         {
             return Ok(Response::ReturnErrno(e));
         }
@@ -2374,13 +2382,21 @@ impl Kernel {
                 let Some(destination) = destination else {
                     return SendSnapshot::Complete(Response::ReturnErrno(errno::ENOTCONN));
                 };
-                ns.udp_send_to_once(
-                    identity.handle,
-                    data,
-                    destination.ip,
-                    destination.port,
-                    identity.family == AF_INET6,
-                )
+                if let Some(reply) = self.egress.dns_reply(destination.ip, destination.port, data) {
+                    // Queue before completing the send. Dispatch publishes
+                    // the readiness change through the same reactor as wire I/O.
+                    let source = std::net::SocketAddr::new(destination.ip, destination.port);
+                    ns.udp_deliver_local(identity.handle, source, reply)
+                        .map(|()| Some(data.len()))
+                } else {
+                    ns.udp_send_to_once(
+                        identity.handle,
+                        data,
+                        destination.ip,
+                        destination.port,
+                        identity.family == AF_INET6,
+                    )
+                }
             }
             SockKind::Icmp | SockKind::RawIcmp => {
                 let Some(destination) = destination else {
@@ -2548,6 +2564,13 @@ impl Kernel {
                     port,
                     flowinfo: 0,
                     scope_id: 0,
+                })
+                .map(|address| {
+                    if peer {
+                        stored_peer.unwrap_or(address)
+                    } else {
+                        address
+                    }
                 })
                 .or(if peer || state == SockState::Fresh {
                     None

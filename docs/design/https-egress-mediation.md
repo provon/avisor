@@ -1,8 +1,8 @@
 # HTTPS Egress Mediation and Credential Injection
 
-**Status:** Milestone 1 implemented (Stage 26). This document records the
-design; the "Implementation record" section below lists the concrete
-decisions taken. Milestone 2 remains proposed follow-up work.
+**Status:** Stage 26 implements explicit mediation and the first,
+single-route transparent mode. Multi-route transparent mediation remains
+follow-up work.
 
 ## Problem
 
@@ -99,6 +99,52 @@ Guest application       Host-side gateway                  Upstream API
   are configuration, not enforcement.
 
 ### Milestone 2: Transparent Mediation
+
+The first implementation takes the Sentry `connect(2)` option below. A single
+static mapping fixes the gateway's route at startup, so no side channel is
+needed to carry an arbitrary destination through the TAP ingress. It does
+not assign the synthetic IP to a host interface or require a NAT rule.
+
+Set `synthetic_ip = 198.18.0.1` before `[[route]]` in the existing `--egress`
+config. Use a concrete IPv4 `listen` on a dedicated TAP and configure exactly
+one hostname route with `port = 443`. The host TCP listener may use a high
+port. With a TAP owned by the invoking user, start without `sudo`:
+
+```sh
+./target/release/avisor run \
+  --net 'tap:mv-tap=10.0.0.2/30' --egress gateway.conf \
+  /usr/bin/curl https://api.example.com/v1/models
+```
+
+Here `gateway.conf` listens on `10.0.0.1:8443`, and `mv-tap` is already
+configured with `10.0.0.1/30` on the host. Creating or configuring TAP can
+require administrator privileges once; neither Avisor nor the gateway needs
+to bind host UDP 53. Run only with a dedicated and isolated TAP. The source IP
+filter is not authentication on a shared link.
+
+In this mode Avisor replaces the guest's `/etc/resolv.conf` and removes
+proxy environment variables. The resolver looks like UDP port 53 on the
+gateway IP to the guest, but the Sentry answers in-process and queues the
+reply on the originating virtual socket. The query and reply never cross
+TAP. DNS returns one IPv4 A record, NODATA for AAAA on that name, and
+NXDOMAIN for unknown names. The same bounded queue drives `poll`,
+`FIONREAD`, and receives. The Sentry permits exactly the virtual resolver's
+UDP endpoint and maps only
+`synthetic_ip:443` to the gateway TCP listener. The guest still sees the
+synthetic peer from `getpeername(2)`. Raw TLS enters the same HTTP validation
+and injection code as explicit CONNECT. Omitting `synthetic_ip` keeps
+explicit CONNECT mode unchanged.
+
+DNS over TCP, multi-route or IPv6 synthetic addresses, shared-link
+authentication, and managed-container lifecycle are not part of this slice.
+As with explicit mode, the workload must trust the gateway CA.
+
+Run `cargo test --test syscalls stage26_egress_gateway_injects_and_denies --
+--nocapture` to exercise both modes. The test uses `sudo` for temporary
+interface setup and the separate AF_PACKET scenario, but runs the TAP
+scenario directly as the invoking user.
+
+#### Multi-route Follow-up
 
 Pursue this only for clients that cannot configure a proxy. Introduce a
 policy DNS resolver and a per-sandbox mapping from synthetic addresses to

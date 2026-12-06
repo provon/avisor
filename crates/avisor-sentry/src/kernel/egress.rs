@@ -17,7 +17,7 @@
 //! choice in its netstack's `pkg/tcpip` filter hooks, driven by runsc
 //! configuration.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The guest's egress permission.
 #[derive(Clone, Debug, Default)]
@@ -28,32 +28,53 @@ pub enum EgressPolicy {
     /// Only these (address, port) TCP destinations are reachable; all other
     /// TCP connections and every datagram send fail with `EPERM`.
     AllowOnly(Vec<(IpAddr, u16)>),
+    /// Map one logical HTTPS peer to a dedicated gateway and serve its
+    /// DNS record locally at the guest-visible resolver endpoint.
+    Transparent {
+        /// Synthetic address returned to this sandbox by policy DNS.
+        synthetic: Ipv4Addr,
+        /// Physical TCP listener for the single configured TLS route.
+        gateway: SocketAddr,
+        /// Only this hostname has an A record in policy DNS.
+        hostname: String,
+    },
 }
 
 impl EgressPolicy {
-    /// May the guest open a TCP connection to `ip:port`?
-    pub fn check_tcp(&self, ip: IpAddr, port: u16) -> Result<(), i32> {
+    /// Resolve an authorized `connect(2)` destination to its wire endpoint.
+    /// Return `EPERM` for any other destination under a restricted policy.
+    pub fn tcp_target(&self, ip: IpAddr, port: u16) -> Result<SocketAddr, i32> {
+        let requested = SocketAddr::new(ip, port);
         match self {
-            EgressPolicy::Open => Ok(()),
-            EgressPolicy::AllowOnly(allowed) => {
-                if allowed.iter().any(|&(addr, p)| addr == ip && p == port) {
-                    Ok(())
-                } else {
-                    Err(avisor_abi::errno::EPERM)
-                }
-            }
+            Self::Open => Ok(requested),
+            Self::AllowOnly(allowed) if allowed.contains(&(ip, port)) => Ok(requested),
+            Self::Transparent { synthetic, gateway, .. }
+                if ip == IpAddr::V4(*synthetic) && port == 443 => Ok(*gateway),
+            _ => Err(avisor_abi::errno::EPERM),
         }
     }
 
-    /// May the guest send a datagram (UDP or raw ICMP) to `ip`?
-    ///
-    /// The egress gateway is TCP-only, so an active policy denies all
-    /// datagram egress — covering the design doc's "deny direct TCP,
-    /// UDP/QUIC, and alternate resolver paths where not required".
-    pub fn check_datagram(&self, _ip: IpAddr) -> Result<(), i32> {
+    /// Answer an already-authorized DNS datagram locally. The outer option
+    /// distinguishes a local DNS endpoint from a wire destination; an empty
+    /// inner option means the malformed query must be dropped, not forwarded.
+    pub(crate) fn dns_reply(&self, ip: IpAddr, port: u16, data: &[u8]) -> Option<Option<Vec<u8>>> {
         match self {
-            EgressPolicy::Open => Ok(()),
-            EgressPolicy::AllowOnly(_) => Err(avisor_abi::errno::EPERM),
+            Self::Transparent { synthetic, gateway, hostname }
+                if ip == gateway.ip() && port == 53 =>
+            {
+                Some(crate::policy_dns::answer(data, hostname, *synthetic))
+            }
+            _ => None,
+        }
+    }
+
+    /// Authorize a guest datagram destination. `udp` distinguishes DNS-capable
+    /// sockets from ICMP; otherwise an ICMP port value could match the DNS rule.
+    pub fn check_datagram(&self, ip: IpAddr, port: u16, udp: bool) -> Result<(), i32> {
+        match self {
+            Self::Open => Ok(()),
+            Self::Transparent { gateway, .. } if udp && port == 53 && ip == gateway.ip() => Ok(()),
+            _ => Err(avisor_abi::errno::EPERM),
         }
     }
 }
@@ -65,24 +86,24 @@ mod tests {
     #[test]
     fn open_policy_allows_everything() {
         let policy = EgressPolicy::Open;
-        assert!(policy.check_tcp("8.8.8.8".parse().unwrap(), 443).is_ok());
-        assert!(policy.check_datagram("8.8.8.8".parse().unwrap()).is_ok());
+        assert!(policy.tcp_target("8.8.8.8".parse().unwrap(), 443).is_ok());
+        assert!(policy.check_datagram("8.8.8.8".parse().unwrap(), 53, true).is_ok());
     }
 
     #[test]
     fn allow_only_permits_exactly_the_listed_destinations() {
         let policy = EgressPolicy::AllowOnly(vec![("10.0.0.1".parse().unwrap(), 8443)]);
-        assert!(policy.check_tcp("10.0.0.1".parse().unwrap(), 8443).is_ok());
+        assert!(policy.tcp_target("10.0.0.1".parse().unwrap(), 8443).is_ok());
         assert_eq!(
-            policy.check_tcp("10.0.0.1".parse().unwrap(), 443),
+            policy.tcp_target("10.0.0.1".parse().unwrap(), 443),
             Err(avisor_abi::errno::EPERM)
         );
         assert_eq!(
-            policy.check_tcp("10.0.0.2".parse().unwrap(), 8443),
+            policy.tcp_target("10.0.0.2".parse().unwrap(), 8443),
             Err(avisor_abi::errno::EPERM)
         );
         assert_eq!(
-            policy.check_datagram("10.0.0.1".parse().unwrap()),
+            policy.check_datagram("10.0.0.1".parse().unwrap(), 53, true),
             Err(avisor_abi::errno::EPERM)
         );
     }

@@ -3486,14 +3486,20 @@ server.serve_forever()
 
     // Run one guest command with the egress gateway and a configurable
     // environment (the proxy variables are the client's, per the design).
-    let run_egress = |envs: &[&str], args: &[&str]| -> (String, String, i32) {
+    let run_gateway = |net: &str, envs: &[&str], args: &[&str]| -> (String, String, i32) {
         let avisor = env!("CARGO_BIN_EXE_avisor");
-        let mut cmd = Command::new("sudo");
-        cmd.arg("-n")
-            .arg(avisor)
-            .arg("run")
+        // AF_PACKET needs privileges. TAP was configured for the invoking
+        // user; launch the gateway and sandbox directly on that path.
+        let mut cmd = if net.starts_with("tap:") {
+            Command::new(avisor)
+        } else {
+            let mut sudo = Command::new("sudo");
+            sudo.arg("-n").arg(avisor);
+            sudo
+        };
+        cmd.arg("run")
             .arg("--net")
-            .arg(veth.net_spec())
+            .arg(net)
             .arg("--egress")
             .arg(&config);
         for env in envs {
@@ -3508,6 +3514,7 @@ server.serve_forever()
             .expect("spawn avisor");
         collect_sandbox(child, Duration::from_secs(30))
     };
+    let run_egress = |envs: &[&str], args: &[&str]| run_gateway(&veth.net_spec(), envs, args);
     // No proxy or CA environment variables are passed: `--egress` seeds
     // https_proxy/HTTPS_PROXY automatically, and the gateway CA is appended
     // to the rootfs's system bundle, so the client works with its normal
@@ -3561,7 +3568,7 @@ server.serve_forever()
 
     // 4. A CONNECT to an unconfigured authority is refused with 403 and
     //    produces no upstream request.
-    let (out, err, code) = run_egress(
+    let (_out, err, code) = run_egress(
         &proxy_env,
         &["/usr/bin/curl", "-sS", "https://other.test:9443/"],
     );
@@ -3595,4 +3602,108 @@ server.serve_forever()
     );
     assert!(!out.contains(token), "token leaked into the guest environment");
     assert!(!err.contains(token), "token leaked into the gateway log");
+
+    // Reuse the mock upstream to verify the same injection path without
+    // CONNECT. The guest URL still uses standard port 443 even though the
+    // host-side gateway and upstream listen on high ports.
+    let Some(tap) = TapGuard::setup("eg", "10.203.1") else {
+        eprintln!("SKIP: transparent egress requires a dedicated TAP");
+        return;
+    };
+    std::fs::write(
+        &config,
+        format!(
+            "listen = 10.203.1.1:8443\nsynthetic_ip = 198.18.0.1\n\n[[route]]\nhost = upstream.test\nport = 443\nupstream = 127.0.0.1:9443\nupstream_ca = {ca}\nheader = X-Api-Key\nmode = inject\ntoken_file = {token_file}\npath_prefix = /v1/\n"
+        ),
+    )
+    .unwrap();
+    let tap_spec = format!("tap:{}=10.203.1.2/30", tap.name);
+    let (out, err, code) = run_gateway(
+        &tap_spec,
+        &["HTTPS_PROXY=http://192.0.2.1:9999", "ALL_PROXY=http://192.0.2.1:9999"],
+        &["/usr/bin/curl", "-fsS", "https://upstream.test/v1/transparent"],
+    );
+    assert_eq!(code, 0, "transparent request failed; stderr:\n{err}");
+    assert!(out.contains("upstream-marker"), "{out}");
+    assert!(!out.contains(token) && !err.contains(token));
+    let forwarded = std::fs::read_to_string(&upstream_log).unwrap();
+    assert!(forwarded.ends_with("PATH /v1/transparent COUNT 1 TOKEN 1\n"));
+
+    let (out, err, code) = run_gateway(
+        &tap_spec,
+        &[],
+        &["/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://upstream.test/denied"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "403");
+
+    let (out, err, code) = run_gateway(
+        &tap_spec,
+        &[],
+        &["/usr/bin/python3", "-c", r#"
+import errno, fcntl, os, select, socket, ssl, struct
+assert all(key.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy') for key in os.environ)
+assert socket.gethostbyname('upstream.test') == '198.18.0.1'
+try:
+    socket.gethostbyname('denied.test')
+except socket.gaierror as error:
+    assert error.errno == socket.EAI_NONAME, error
+else:
+    raise AssertionError('unexpected DNS answer')
+resolver = ('10.203.1.1', 53)
+question = bytes.fromhex('123401000001000000000000') + b'\x08upstream\x04test\x00\x00\x01\x00\x01'
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
+    conn.settimeout(5)
+    poll = select.poll()
+    poll.register(conn, select.POLLIN)
+    assert not poll.poll(0)
+    assert conn.sendto(question, resolver) == len(question)
+    assert poll.poll(1000)
+    expected_size = len(question) + 16
+    assert struct.unpack('i', fcntl.ioctl(conn, 0x541b, bytes(4)))[0] == expected_size
+    reply, source = conn.recvfrom(512)
+    assert source == resolver
+    assert len(reply) == expected_size and reply[-4:] == socket.inet_aton('198.18.0.1')
+    assert not poll.poll(0)
+    conn.connect(resolver)
+    assert os.write(conn.fileno(), question) == len(question)
+    assert os.read(conn.fileno(), 512) == reply
+    assert conn.send(b'malformed') == len(b'malformed')
+    assert not poll.poll(0)
+with socket.create_connection(('198.18.0.1', 443), timeout=5) as conn:
+    assert conn.getpeername() == ('198.18.0.1', 443), conn.getpeername()
+with socket.create_connection(('198.18.0.1', 443), timeout=5) as conn:
+    try:
+        ssl.create_default_context().wrap_socket(conn, server_hostname='denied.test')
+    except ssl.SSLError:
+        pass
+    else:
+        raise AssertionError('wrong TLS name was accepted')
+for peer, kind in [
+    (('10.203.1.1', 8443), socket.SOCK_STREAM),
+    (('192.0.2.1', 443), socket.SOCK_STREAM),
+    (('198.18.0.1', 444), socket.SOCK_STREAM),
+    (('192.0.2.53', 53), socket.SOCK_DGRAM),
+    (('10.203.1.1', 443), socket.SOCK_DGRAM),
+]:
+    with socket.socket(socket.AF_INET, kind) as conn:
+        try:
+            conn.connect(peer)
+        except PermissionError as error:
+            assert error.errno == errno.EPERM, error
+        else:
+            raise AssertionError(peer)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
+    try:
+        conn.sendto(b'test', ('10.203.1.1', 443))
+    except PermissionError as error:
+        assert error.errno == errno.EPERM, error
+    else:
+        raise AssertionError('unconnected UDP send was not denied')
+print('transparent policy ok')
+"#],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "transparent policy ok");
+    assert_eq!(std::fs::read_to_string(&upstream_log).unwrap(), forwarded);
 }

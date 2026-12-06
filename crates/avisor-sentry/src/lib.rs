@@ -33,6 +33,8 @@ pub mod supervisor;
 // time, ioctl routing, and compatibility handlers.
 #[path = "kernel/egress.rs"]
 pub mod egress;
+#[path = "network/policy_dns.rs"]
+mod policy_dns;
 #[path = "kernel/handlers.rs"]
 pub mod handlers;
 #[path = "kernel/ioctl.rs"]

@@ -21,7 +21,7 @@
 //! Logging never includes tokens, placeholders, or credential header values.
 
 use std::io::{self, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,6 +102,11 @@ impl Context {
             .iter()
             .find(|r| r.route.port == port && r.route.host.eq_ignore_ascii_case(host))
     }
+
+    /// Return the public CA certificate for the supervisor startup handshake.
+    pub(crate) fn ca_pem(&self) -> String {
+        self.authority.ca_pem()
+    }
 }
 
 /// Decrements the connection counter on drop.
@@ -114,14 +119,17 @@ impl Drop for ActiveGuard<'_> {
 }
 
 /// Accept connections forever, spawning one bounded thread per connection.
+/// With `guest` set, accept raw TLS only from the dedicated guest address;
+/// otherwise require HTTP `CONNECT` before TLS.
 ///
 /// Never returns: sandbox teardown is handled by the supervisor-socket
 /// watchdog in `crate::serve`, which exits the process.
-pub fn accept_loop(listener: TcpListener, context: Context) -> ! {
+pub fn accept_loop(listener: TcpListener, context: Context, guest: Option<Ipv4Addr>) -> ! {
     let context = Arc::new(context);
     loop {
         let stream = match listener.accept() {
-            Ok((stream, _peer)) => stream,
+            Ok((stream, peer)) if guest.is_none_or(|ip| peer.ip() == IpAddr::V4(ip)) => stream,
+            Ok(_) => continue,
             Err(error) => {
                 log!("accept failed: {error}");
                 std::thread::sleep(Duration::from_millis(10));
@@ -130,6 +138,10 @@ pub fn accept_loop(listener: TcpListener, context: Context) -> ! {
         };
         if context.active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
             context.active.fetch_sub(1, Ordering::Relaxed);
+            if guest.is_some() {
+                // The transparent peer expects TLS, never a plaintext HTTP error.
+                continue;
+            }
             let mut stream = stream;
             let _ = write_plain_response(
                 &mut stream,
@@ -142,7 +154,7 @@ pub fn accept_loop(listener: TcpListener, context: Context) -> ! {
         let context = Arc::clone(&context);
         std::thread::spawn(move || {
             let _guard = ActiveGuard(&context.active);
-            if let Err(error) = handle_connection(stream, &context) {
+            if let Err(error) = handle_connection(stream, &context, guest.is_some()) {
                 log!("connection ended with error: {error}");
             }
         });
@@ -263,36 +275,49 @@ fn sockaddr_of(addr: SocketAddr) -> (i32, libc::sockaddr_storage, libc::socklen_
 }
 
 /// The full per-connection flow; errors close both sides.
-fn handle_connection(stream: TcpStream, context: &Context) -> io::Result<()> {
+fn admit_connect<'a>(
+    stream: &mut TcpStream,
+    context: &'a Context,
+) -> io::Result<Option<&'a RouteContext>> {
+    let mut plain_reader = BufReader::new(stream.try_clone()?);
+    let connect = match RequestHead::read(&mut plain_reader)? {
+        Some(head) => head,
+        None => return Ok(None), // peer went away before asking anything
+    };
+    if !connect.method.eq_ignore_ascii_case("CONNECT") {
+        write_plain_response(stream, 405, "Method Not Allowed", "CONNECT only")?;
+        return Ok(None);
+    }
+    let Some((host, port)) = http::parse_authority(&connect.target) else {
+        write_plain_response(stream, 400, "Bad Request", "bad CONNECT authority")?;
+        return Ok(None);
+    };
+    let Some(route) = context.route_for(&host, port) else {
+        log!("CONNECT {host}:{port} -> 403 (no route)");
+        write_plain_response(stream, 403, "Forbidden", "no such route")?;
+        return Ok(None);
+    };
+    log!("CONNECT {host}:{port} -> tunnel established");
+    stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    stream.flush()?;
+    Ok(Some(route))
+}
+
+fn handle_connection(mut stream: TcpStream, context: &Context, transparent: bool) -> io::Result<()> {
     let started = Instant::now();
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     stream.set_write_timeout(Some(IDLE_TIMEOUT))?;
     stream.set_nodelay(true).ok();
-
-    // Phase 1: the CONNECT tunnel request in plaintext.
-    let mut plain_reader = BufReader::new(stream.try_clone()?);
-    let mut plain_writer = stream;
-    let connect = match RequestHead::read(&mut plain_reader)? {
-        Some(head) => head,
-        None => return Ok(()), // peer went away before asking anything
+    let route = if transparent {
+        // Startup permits exactly one route. The listener fixes the identity;
+        // neither client SNI nor HTTP Host can select another credential.
+        &context.routes[0]
+    } else {
+        let Some(route) = admit_connect(&mut stream, context)? else {
+            return Ok(());
+        };
+        route
     };
-    if !connect.method.eq_ignore_ascii_case("CONNECT") {
-        write_plain_response(&mut plain_writer, 405, "Method Not Allowed", "CONNECT only")?;
-        return Ok(());
-    }
-    let Some((host, port)) = http::parse_authority(&connect.target) else {
-        write_plain_response(&mut plain_writer, 400, "Bad Request", "bad CONNECT authority")?;
-        return Ok(());
-    };
-    let Some(route) = context.route_for(&host, port) else {
-        log!("CONNECT {host}:{port} -> 403 (no route)");
-        write_plain_response(&mut plain_writer, 403, "Forbidden", "no such route")?;
-        return Ok(());
-    };
-    log!("CONNECT {host}:{port} -> tunnel established");
-    plain_writer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    plain_writer.flush()?;
-    drop(plain_reader);
 
     // Phase 2: TLS termination with the tunnel host's certificate. The
     // resolver refuses a mismatched SNI, so a completed handshake means the
@@ -303,7 +328,7 @@ fn handle_connection(stream: TcpStream, context: &Context) -> io::Result<()> {
         .map_err(io::Error::other)?;
     let server_conn = rustls::ServerConnection::new(tls_config)
         .map_err(io::Error::other)?;
-    let tls_stream = rustls::StreamOwned::new(server_conn, plain_writer);
+    let tls_stream = rustls::StreamOwned::new(server_conn, stream);
     let mut client = BufReader::new(tls_stream);
 
     // Phase 3: one validated, injected request at a time until close.

@@ -22,7 +22,9 @@
 //! Ephemeral ports: smoltcp's `connect` rejects local port 0, so the stack
 //! allocates ports itself from the IANA ephemeral range (49152+).
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant as StdInstant};
 
@@ -81,7 +83,15 @@ pub struct NetStack {
     local_ipv6: Option<std::net::Ipv6Addr>,
     /// Next ephemeral port candidate (49152..=65535, wrapping).
     next_ephemeral: u16,
+    /// Policy DNS sockets receive only locally generated datagrams.
+    local_udp_only: bool,
+    /// Bounded reply queues keyed by socket handle, shared across fd aliases.
+    local_udp: HashMap<SocketHandle, VecDeque<(Vec<u8>, SocketAddr)>>,
 }
+
+/// UDP may drop datagrams under pressure; do not let slow readers accumulate
+/// an unbounded number of policy DNS responses.
+const LOCAL_UDP_QUEUE_LIMIT: usize = 64;
 
 /// Convenience: smoltcp's clock.
 fn now() -> Instant {
@@ -145,6 +155,8 @@ impl NetStack {
             local_ipv4,
             local_ipv6,
             next_ephemeral: 49152,
+            local_udp_only: false,
+            local_udp: HashMap::new(),
         })
     }
 
@@ -450,6 +462,7 @@ impl NetStack {
 
     /// Remove the socket from the set (after close/abort).
     pub fn remove(&mut self, h: SocketHandle) {
+        self.local_udp.remove(&h);
         self.sockets.remove(h);
     }
 
@@ -523,6 +536,33 @@ impl NetStack {
         (ep.port != 0).then_some(ep.port)
     }
 
+    /// Enable virtual-only UDP before any sandbox sockets exist. UDP
+    /// `recvfrom`, `poll`, and `FIONREAD` then ignore packets from the bridge.
+    pub fn enable_local_udp(&mut self) {
+        self.local_udp_only = true;
+    }
+
+    /// Deliver one policy DNS reply to its originating virtual UDP socket.
+    /// Bind the source socket on first send as Linux does; return its bind
+    /// error if that fails. A full receive queue drops the reply, as UDP does.
+    pub fn udp_deliver_local(
+        &mut self,
+        handle: SocketHandle,
+        source: SocketAddr,
+        reply: Option<Vec<u8>>,
+    ) -> Result<(), i32> {
+        if self.udp_local_port(handle).is_none() {
+            self.udp_bind(handle, 0, source.is_ipv6())?;
+        }
+        if let Some(data) = reply {
+            let queue = self.local_udp.entry(handle).or_default();
+            if queue.len() < LOCAL_UDP_QUEUE_LIMIT {
+                queue.push_back((data, source));
+            }
+        }
+        Ok(())
+    }
+
     /// `sendto`: one datagram to (ip, port). Auto-binds an ephemeral port if
     /// the socket was never bound (UDP semantics).
     pub fn udp_send_to(
@@ -554,6 +594,10 @@ impl NetStack {
         port: u16,
         ipv6: bool,
     ) -> Result<Option<usize>, i32> {
+        if self.local_udp_only {
+            // No UDP destination can fall back to the bridge in this mode.
+            return Err(libc::EPERM);
+        }
         if self.udp_local_port(h).is_none() {
             self.udp_bind(h, 0, ipv6)?;
         }
@@ -595,6 +639,14 @@ impl NetStack {
         h: SocketHandle,
         max: usize,
     ) -> Result<Option<(Vec<u8>, std::net::IpAddr, u16)>, i32> {
+        if self.local_udp_only {
+            return Ok(self.local_udp.get_mut(&h).and_then(VecDeque::pop_front).map(
+                |(mut data, source)| {
+                    data.truncate(max);
+                    (data, source.ip(), source.port())
+                },
+            ));
+        }
         self.poll_once();
         let socket = self.sockets.get_mut::<udp::Socket>(h);
         match socket.recv() {
@@ -618,9 +670,27 @@ impl NetStack {
     /// UDP readiness for poll(2): readable when a datagram is queued;
     /// writable whenever the tx buffer has room (always, at our sizes).
     pub fn udp_readiness(&mut self, h: SocketHandle) -> (bool, bool) {
+        if self.local_udp_only {
+            return (self.local_udp.get(&h).is_some_and(|queue| !queue.is_empty()), true);
+        }
         self.poll_once();
         let socket = self.sockets.get_mut::<udp::Socket>(h);
         (socket.can_recv(), socket.can_send())
+    }
+
+    /// Return the next UDP datagram size for `ioctl(FIONREAD)` without
+    /// consuming it. Linux reports zero for an empty queue or datagram.
+    pub fn udp_recv_queue(&mut self, handle: SocketHandle) -> usize {
+        if self.local_udp_only {
+            return self.local_udp.get(&handle)
+                .and_then(VecDeque::front)
+                .map_or(0, |(data, _)| data.len());
+        }
+        self.poll_once();
+        self.sockets
+            .get_mut::<udp::Socket>(handle)
+            .peek()
+            .map_or(0, |(data, _)| data.len())
     }
 
     // -----------------------------------------------------------------------

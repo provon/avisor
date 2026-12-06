@@ -353,6 +353,7 @@ pub struct PendingUnixStreamWrite {
     endpoint: Arc<UnixStreamEndpoint>,
     data: Vec<u8>,
     ancillary: Option<UnixAncillary>,
+    suppress_sigpipe: bool,
 }
 
 /// Deferred state for a blocking connected Unix datagram read.
@@ -452,6 +453,7 @@ impl PendingUnixStreamWrite {
             &self.endpoint,
             &self.data,
             self.ancillary.as_ref(),
+            self.suppress_sigpipe,
         ) {
             PipeSnapshot::Complete(response) => {
                 Some(crate::signal::deliver_on_answer(&self.task, response).await)
@@ -1667,6 +1669,17 @@ pub fn unix_stream_write(
     fd: i32,
     data: Vec<u8>,
 ) -> Result<Response, PendingSyscall> {
+    unix_stream_send(task, fd, data, false)
+}
+
+/// Send on a connected Unix stream, honoring `MSG_NOSIGNAL` on both
+/// immediate and deferred `EPIPE` without changing ordinary `write(2)`.
+pub fn unix_stream_send(
+    task: Arc<Task>,
+    fd: i32,
+    data: Vec<u8>,
+    suppress_sigpipe: bool,
+) -> Result<Response, PendingSyscall> {
     if data.is_empty() {
         return Ok(Response::ReturnValue(0));
     }
@@ -1682,7 +1695,7 @@ pub fn unix_stream_write(
             .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
         (endpoint, nonblocking)
     };
-    match unix_stream_write_snapshot(&task, fd, &endpoint, &data, None) {
+    match unix_stream_write_snapshot(&task, fd, &endpoint, &data, None, suppress_sigpipe) {
         PipeSnapshot::Complete(response) => Ok(response),
         PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
         PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(PendingUnixStreamWrite {
@@ -1691,6 +1704,7 @@ pub fn unix_stream_write(
             endpoint,
             data,
             ancillary: None,
+            suppress_sigpipe,
         })),
     }
 }
@@ -1723,7 +1737,7 @@ pub fn unix_stream_sendmsg(
             .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
         (endpoint, nonblocking || dontwait)
     };
-    match unix_stream_write_snapshot(&task, fd, &endpoint, &data, Some(&ancillary)) {
+    match unix_stream_write_snapshot(&task, fd, &endpoint, &data, Some(&ancillary), false) {
         PipeSnapshot::Complete(response) => Ok(response),
         PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
         PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(PendingUnixStreamWrite {
@@ -1732,6 +1746,7 @@ pub fn unix_stream_sendmsg(
             endpoint,
             data,
             ancillary: Some(ancillary),
+            suppress_sigpipe: false,
         })),
     }
 }
@@ -2213,6 +2228,7 @@ fn unix_stream_write_snapshot(
     expected: &Arc<UnixStreamEndpoint>,
     data: &[u8],
     ancillary: Option<&UnixAncillary>,
+    suppress_sigpipe: bool,
 ) -> PipeSnapshot {
     let files = task.proc_.files.lock().unwrap();
     match files.get(fd) {
@@ -2224,7 +2240,9 @@ fn unix_stream_write_snapshot(
     drop(files);
     if !outgoing.reader_open {
         drop(outgoing);
-        raise_sigpipe_if_default(task);
+        if !suppress_sigpipe {
+            raise_sigpipe_if_default(task);
+        }
         return PipeSnapshot::Complete(Response::ReturnErrno(errno::EPIPE));
     }
     let space = UNIX_STREAM_CAPACITY - outgoing.buf.len();

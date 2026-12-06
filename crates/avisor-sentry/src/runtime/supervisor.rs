@@ -375,7 +375,13 @@ fn spawn_with_mode(mut prepared: crate::container::Prepared, managed: bool) -> i
     //    child must close its inherited copy of the AF_PACKET fd (a sandbox
     //    holding it could inject frames directly, bypassing the stack).
     let netstack = match &prepared.net {
-        Some(cfg) => Some(NetStack::new(cfg)?),
+        Some(cfg) => {
+            let mut stack = NetStack::new(cfg)?;
+            if matches!(prepared.egress, crate::egress::EgressPolicy::Transparent { .. }) {
+                stack.enable_local_udp();
+            }
+            Some(stack)
+        }
         None => None,
     };
     let net_fd = netstack.as_ref().map(|ns| ns.raw_fd());

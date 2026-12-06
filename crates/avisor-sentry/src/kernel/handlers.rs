@@ -665,7 +665,7 @@ impl Kernel {
                 t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
                 Some(FdEntry::UnixStream(_))
             ) {
-                if a[3] != 0 || a[4] != 0 || a[5] != 0 {
+                if a[3] & !(libc::MSG_NOSIGNAL as u64) != 0 || a[4] != 0 || a[5] != 0 {
                     return DispatchResult::Immediate(
                         signal::deliver_on_answer(&t, Response::ReturnErrno(errno::EOPNOTSUPP))
                             .await,
@@ -680,10 +680,11 @@ impl Kernel {
                         );
                     }
                 };
-                return match pollables::unix_stream_write(
+                return match pollables::unix_stream_send(
                     std::sync::Arc::clone(&t),
                     a[0] as u32 as i32,
                     data,
+                    a[3] & libc::MSG_NOSIGNAL as u64 != 0,
                 ) {
                     Ok(response) => {
                         DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)

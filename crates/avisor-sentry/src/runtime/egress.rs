@@ -10,13 +10,13 @@
 //! The handshake exists because container preparation needs the CA's public
 //! certificate *before* the mount plan is built: the gateway generates (or
 //! loads) the CA, binds its listener, and only then reports
-//! `CA-PEM-BEGIN…CA-PEM-END` + `LISTEN addr` over the socket. The private
+//! `CA-PEM-BEGIN…CA-PEM-END`, `LISTEN addr`, and the ingress mode. The private
 //! key never crosses. Teardown is EOF-driven like the Gofer's: dropping the
 //! handle closes the supervisor's end, the gateway's watchdog sees EOF and
 //! exits, and the Drop impl reaps the child (SIGKILL as the backstop).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -35,14 +35,21 @@ pub struct EgressHandle {
     pub ca_pem: Vec<u8>,
     /// The address the gateway listens on (the guest's only egress target).
     pub listen: SocketAddr,
+    /// Synthetic HTTPS address and DNS hostname; absent for CONNECT mode.
+    pub transparent: Option<(Ipv4Addr, String)>,
 }
 
+/// Public gateway startup metadata: CA, bound address, and optional DNS mapping.
+type Handshake = (Vec<u8>, SocketAddr, Option<(Ipv4Addr, String)>);
+
 /// Fork the gateway and wait for its handshake.
+/// `tap_guest` is the isolated TAP's guest IPv4 address when available;
+/// transparent mode requires it and explicit proxy mode does not use it.
 ///
 /// # Errors
 /// Socketpair/fork failure, the gateway exiting before or during the
 /// handshake (bad config, bind failure), or a handshake timeout.
-pub fn spawn(config_path: &Path) -> io::Result<EgressHandle> {
+pub fn spawn(config_path: &Path, tap_guest: Option<Ipv4Addr>) -> io::Result<EgressHandle> {
     let mut sv = [0; 2];
     // SAFETY: `sv` is a valid two-element array for socketpair to fill.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
@@ -67,7 +74,7 @@ pub fn spawn(config_path: &Path) -> io::Result<EgressHandle> {
         unsafe {
             libc::close(parent_end);
         }
-        let code = avisor_egress::serve(child_end, config_path);
+        let code = avisor_egress::serve(child_end, config_path, tap_guest);
         // SAFETY: terminate without running the parent's inherited libc
         // cleanup handlers.
         unsafe {
@@ -80,11 +87,12 @@ pub fn spawn(config_path: &Path) -> io::Result<EgressHandle> {
     }
 
     match read_handshake(parent_end) {
-        Ok((ca_pem, listen)) => Ok(EgressHandle {
+        Ok((ca_pem, listen, transparent)) => Ok(EgressHandle {
             pid,
             socket: parent_end,
             ca_pem,
             listen,
+            transparent,
         }),
         Err(error) => {
             // The gateway failed to start (or spoke nonsense): reap it so no
@@ -102,8 +110,8 @@ pub fn spawn(config_path: &Path) -> io::Result<EgressHandle> {
     }
 }
 
-/// Read the gateway handshake: magic line, PEM block, LISTEN line.
-fn read_handshake(socket: RawFd) -> io::Result<(Vec<u8>, SocketAddr)> {
+/// Read the gateway handshake, including its final ingress-mode line.
+fn read_handshake(socket: RawFd) -> io::Result<Handshake> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
@@ -139,7 +147,7 @@ fn read_handshake(socket: RawFd) -> io::Result<(Vec<u8>, SocketAddr)> {
             ));
         }
         buf.extend_from_slice(&chunk[..n as usize]);
-        if buf.len() > 64 * 1024 {
+    if buf.len() > 64 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "egress handshake too large",
@@ -149,7 +157,7 @@ fn read_handshake(socket: RawFd) -> io::Result<(Vec<u8>, SocketAddr)> {
 }
 
 /// Try to parse a complete handshake from `buf`; `Ok(None)` = need more data.
-fn parse_handshake(buf: &[u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
+fn parse_handshake(buf: &[u8]) -> io::Result<Option<Handshake>> {
     let text = match std::str::from_utf8(buf) {
         Ok(text) => text,
         Err(_) => {
@@ -160,7 +168,8 @@ fn parse_handshake(buf: &[u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
         }
     };
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
-    let mut lines = text.split_inclusive('\n');
+    // A stream read can split any line, including the address and mode.
+    let mut lines = text.split_inclusive('\n').take_while(|line| line.ends_with('\n'));
     match lines.next() {
         Some("AVISOR-EGRESS 1\n") => {}
         Some(_) => return Err(invalid("bad egress handshake magic")),
@@ -193,7 +202,18 @@ fn parse_handshake(buf: &[u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
             None => return Ok(None),
         }
     };
-    Ok(Some((pem.into_bytes(), listen)))
+    let synthetic = match lines.next() {
+        Some("EXPLICIT\n") => None,
+        Some(line) => {
+            let (address, host) = line.strip_prefix("SYNTHETIC ")
+                .and_then(|value| value.trim_end_matches('\n').split_once(' '))
+                .filter(|(_, host)| !host.is_empty() && !host.contains(char::is_whitespace))
+                .ok_or_else(|| invalid("bad egress ingress mode"))?;
+            Some((address.parse().map_err(|_| invalid("bad synthetic address"))?, host.into()))
+        }
+        None => return Ok(None),
+    };
+    Ok(Some((pem.into_bytes(), listen, synthetic)))
 }
 
 impl Drop for EgressHandle {
