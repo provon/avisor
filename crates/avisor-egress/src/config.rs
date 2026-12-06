@@ -27,7 +27,10 @@
 //! upstream dial target and verification name come from the config, never
 //! from the caller-selected CONNECT target beyond that admission check —
 //! the design doc's "configured upstream identities, not a caller-selected
-//! dial target" rule.
+//! dial target" rule. A route's `mode` selects declarative credential
+//! injection (`inject`/`replace`) or a sandboxed Lua policy hook
+//! (`script`, with repeatable `secret NAME = /path` entries; see
+//! `docs/design/egress-scripting.md`).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -67,9 +70,8 @@ pub struct Route {
     pub upstream_name: String,
     /// PEM file with the root certificate(s) trusted for upstream TLS.
     pub upstream_ca: PathBuf,
-    /// The credential header this route manages.
-    pub header: String,
-    /// Injection behavior for `header`.
+    /// The route's policy: declarative injection or a Lua hook
+    /// (`docs/design/egress-scripting.md`).
     pub mode: Mode,
     /// Only request targets starting with this prefix are admitted.
     pub path_prefix: String,
@@ -79,17 +81,25 @@ pub struct Route {
     pub allow_addr: Vec<IpNet>,
 }
 
-/// Route-level credential behavior (design doc: inject and replace modes).
+/// Route-level policy (design doc: inject and replace modes; scripting doc:
+/// the Lua hook mode).
 pub enum Mode {
-    /// Remove every existing copy of the header, then set exactly one with
+    /// Remove every existing copy of `header`, then set exactly one with
     /// the token loaded from `token_file`.
-    Inject { token_file: PathBuf },
-    /// Require every copy of the header to carry `placeholder`, and replace
+    Inject { header: String, token_file: PathBuf },
+    /// Require every copy of `header` to carry `placeholder`, and replace
     /// each placeholder occurrence with the token loaded from `token_file`;
     /// reject the request otherwise.
     Replace {
+        header: String,
         placeholder: String,
         token_file: PathBuf,
+    },
+    /// Run the Lua hook in `script` per request; `secrets` pairs config
+    /// names with host-side files exposed (read-only) to the hook.
+    Script {
+        script: PathBuf,
+        secrets: Vec<(String, PathBuf)>,
     },
 }
 
@@ -276,6 +286,8 @@ struct RouteBuilder {
     mode: Option<String>,
     token_file: Option<PathBuf>,
     placeholder: Option<String>,
+    script: Option<PathBuf>,
+    secrets: Vec<(String, PathBuf)>,
     path_prefix: Option<String>,
     allow_addr: Vec<IpNet>,
 }
@@ -298,9 +310,24 @@ impl RouteBuilder {
             "mode" => self.mode = Some(value.to_string()),
             "token_file" => self.token_file = Some(PathBuf::from(value)),
             "placeholder" => self.placeholder = Some(value.to_string()),
+            "script" => self.script = Some(PathBuf::from(value)),
             "path_prefix" => self.path_prefix = Some(value.to_string()),
             "allow_addr" => self.allow_addr.push(IpNet::parse(value)?),
-            other => return Err(format!("unknown route key {other:?}")),
+            // `secret NAME = /path`: the name rides in the key half so each
+            // line stays one `key = value` pair.
+            other => {
+                let Some(name) = other.strip_prefix("secret ") else {
+                    return Err(format!("unknown route key {other:?}"));
+                };
+                let name = name.trim();
+                if !crate::script::valid_secret_name(name) {
+                    return Err(format!("secret name {name:?}: expected a Lua identifier"));
+                }
+                if self.secrets.iter().any(|(n, _)| n == name) {
+                    return Err(format!("duplicate secret {name:?}"));
+                }
+                self.secrets.push((name.to_string(), PathBuf::from(value)));
+            }
         }
         Ok(())
     }
@@ -320,33 +347,78 @@ impl RouteBuilder {
         let upstream_ca = self
             .upstream_ca
             .ok_or_else(|| err("missing `upstream_ca`".into()))?;
-        let header = self.header.ok_or_else(|| err("missing `header`".into()))?;
-        if !header
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(err(format!("header {header:?}: invalid name")));
-        }
-        let token_file = self
-            .token_file
-            .ok_or_else(|| err("missing `token_file`".into()))?;
+        // Mode-specific keys are strict in both directions: a key that the
+        // chosen mode ignores is a misread credential route, i.e. a security
+        // bug, so it is refused rather than silently dropped.
+        let header = || {
+            self.header
+                .clone()
+                .ok_or_else(|| err("missing `header`".into()))
+                .and_then(|header| {
+                    if header
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        Ok(header)
+                    } else {
+                        Err(err(format!("header {header:?}: invalid name")))
+                    }
+                })
+        };
+        let token_file = || {
+            self.token_file
+                .clone()
+                .ok_or_else(|| err("missing `token_file`".into()))
+        };
+        let reject_foreign = |script_mode: bool| -> Result<(), String> {
+            if script_mode {
+                if self.header.is_some() || self.token_file.is_some() || self.placeholder.is_some() {
+                    return Err(err(
+                        "script mode takes no header/token_file/placeholder".into(),
+                    ));
+                }
+            } else if self.script.is_some() || !self.secrets.is_empty() {
+                return Err(err("script/secret need `mode = script`".into()));
+            }
+            Ok(())
+        };
         let mode = match self.mode.as_deref() {
-            Some("inject") => Mode::Inject { token_file },
+            Some("inject") => {
+                reject_foreign(false)?;
+                Mode::Inject {
+                    header: header()?,
+                    token_file: token_file()?,
+                }
+            }
             Some("replace") => {
+                reject_foreign(false)?;
                 let placeholder = self
                     .placeholder
+                    .clone()
                     .ok_or_else(|| err("replace mode needs `placeholder`".into()))?;
                 if placeholder.is_empty() {
                     return Err(err("placeholder must not be empty".into()));
                 }
                 Mode::Replace {
+                    header: header()?,
                     placeholder,
-                    token_file,
+                    token_file: token_file()?,
+                }
+            }
+            Some("script") => {
+                reject_foreign(true)?;
+                let script = self
+                    .script
+                    .clone()
+                    .ok_or_else(|| err("script mode needs `script`".into()))?;
+                Mode::Script {
+                    script,
+                    secrets: self.secrets.clone(),
                 }
             }
             other => {
                 return Err(err(format!(
-                    "mode must be inject or replace, got {other:?}"
+                    "mode must be inject, replace, or script, got {other:?}"
                 )));
             }
         };
@@ -372,7 +444,6 @@ impl RouteBuilder {
             upstream,
             upstream_name,
             upstream_ca,
-            header,
             mode,
             path_prefix,
             allow_addr: self.allow_addr,
@@ -429,6 +500,58 @@ token_file = /tmp/token
             config.routes[0].mode,
             Mode::Replace { ref placeholder, .. } if placeholder == "__TOKEN__"
         ));
+    }
+
+    const SCRIPT: &str = "\
+listen = 10.0.0.1:8443
+
+[[route]]
+host = api.example.com
+port = 443
+upstream = 203.0.113.10:443
+upstream_ca = /tmp/roots.pem
+mode = script
+script = /etc/avisor/policy.lua
+secret api_token = /tmp/token
+secret tenant_key = /tmp/tenant
+";
+
+    #[test]
+    fn parses_a_script_route() {
+        let config = Config::parse(SCRIPT).expect("parse");
+        let Mode::Script { script, secrets } = &config.routes[0].mode else {
+            panic!("expected script mode");
+        };
+        assert_eq!(script, &PathBuf::from("/etc/avisor/policy.lua"));
+        assert_eq!(
+            secrets,
+            &[
+                ("api_token".to_string(), PathBuf::from("/tmp/token")),
+                ("tenant_key".to_string(), PathBuf::from("/tmp/tenant")),
+            ]
+        );
+    }
+
+    #[test]
+    fn script_mode_key_discipline_is_strict() {
+        // Declarative keys are refused in script mode...
+        let text = format!("{SCRIPT}header = Authorization\n");
+        assert!(Config::parse(&text).is_err());
+        let text = format!("{SCRIPT}token_file = /tmp/token\n");
+        assert!(Config::parse(&text).is_err());
+        // ...and script keys are refused in declarative modes.
+        let text = GOOD.replace("mode = inject", "mode = inject\nscript = /etc/p.lua");
+        assert!(Config::parse(&text).is_err());
+        let text = GOOD.replace("mode = inject", "mode = inject\nsecret a = /tmp/t");
+        assert!(Config::parse(&text).is_err());
+        // A script route needs the script key.
+        let text = SCRIPT.replace("script = /etc/avisor/policy.lua\n", "");
+        assert!(Config::parse(&text).is_err());
+        // Secret names must lex as Lua identifiers and be unique.
+        let text = SCRIPT.replace("secret api_token", "secret 1token");
+        assert!(Config::parse(&text).is_err());
+        let text = format!("{SCRIPT}secret api_token = /tmp/other\n");
+        assert!(Config::parse(&text).is_err());
     }
 
     #[test]

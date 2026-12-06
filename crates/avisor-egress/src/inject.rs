@@ -33,9 +33,14 @@ pub struct Credential {
 
 impl Credential {
     /// Load the token for a route, trimming trailing whitespace/newlines.
+    /// Script-mode routes have no declarative token; the proxy builds their
+    /// policy from `crate::script` instead.
     pub fn load(route: &Route) -> Result<Self, String> {
         let token_file = match &route.mode {
-            Mode::Inject { token_file } | Mode::Replace { token_file, .. } => token_file,
+            Mode::Inject { token_file, .. } | Mode::Replace { token_file, .. } => token_file,
+            Mode::Script { .. } => {
+                return Err("script mode has no declarative token".to_string());
+            }
         };
         let raw = std::fs::read_to_string(token_file)
             .map_err(|e| format!("read token file {}: {e}", token_file.display()))?;
@@ -57,24 +62,28 @@ impl Credential {
 ///
 /// On success the configured header is present exactly once (inject) or with
 /// every placeholder substituted (replace); on failure nothing was written
-/// and the request must not reach the upstream.
+/// and the request must not reach the upstream. Script-mode routes never
+/// reach this function; the proxy dispatches them to `crate::script`.
 pub fn apply(route: &Route, head: &mut RequestHead, credential: &Credential) -> Result<(), Reject> {
     match &route.mode {
-        Mode::Inject { .. } => {
-            remove_header(&mut head.headers, &route.header);
-            head.headers
-                .push((route.header.clone(), credential.token.clone()));
+        Mode::Inject { header, .. } => {
+            remove_header(&mut head.headers, header);
+            head.headers.push((header.clone(), credential.token.clone()));
             Ok(())
         }
-        Mode::Replace { placeholder, .. } => {
-            let values = header_values(&head.headers, &route.header);
+        Mode::Replace {
+            header,
+            placeholder,
+            ..
+        } => {
+            let values = header_values(&head.headers, header);
             if values.is_empty() || values.iter().any(|v| !v.contains(placeholder)) {
                 return Err(Reject::UnknownPlaceholder);
             }
             let token = &credential.token;
             let mut replaced = Vec::with_capacity(head.headers.len());
             for (name, value) in std::mem::take(&mut head.headers) {
-                if name.eq_ignore_ascii_case(&route.header) {
+                if name.eq_ignore_ascii_case(header) {
                     replaced.push((name, value.replace(placeholder.as_str(), token)));
                 } else {
                     replaced.push((name, value));
@@ -83,6 +92,7 @@ pub fn apply(route: &Route, head: &mut RequestHead, credential: &Credential) -> 
             head.headers = replaced;
             Ok(())
         }
+        Mode::Script { .. } => unreachable!("script routes are dispatched to crate::script"),
     }
 }
 
@@ -167,8 +177,8 @@ mod tests {
             upstream: "127.0.0.1:9443".into(),
             upstream_name: "api.test".into(),
             upstream_ca: "/tmp/roots.pem".into(),
-            header: "X-Api-Key".into(),
             mode: Mode::Inject {
+                header: "X-Api-Key".into(),
                 token_file: path.clone(),
             },
             path_prefix: "/".into(),

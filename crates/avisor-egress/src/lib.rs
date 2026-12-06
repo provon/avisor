@@ -6,10 +6,12 @@
 //! A companion process, forked by the supervisor before the sandbox starts
 //! (the same pattern as the Gofer), that terminates guest TLS for explicitly
 //! proxied (`CONNECT`) HTTPS traffic, validates every request against a
-//! configured route table, injects or replaces a credential header, and
-//! forwards the request over a separately verified TLS connection to a
-//! configured upstream. The sandboxed application never holds the upstream
-//! credential; the gateway never leaves the host.
+//! configured route table, applies the route's policy — declarative
+//! credential injection/replacement (`crate::inject`) or a sandboxed Lua
+//! hook (`crate::script`, docs/design/egress-scripting.md) — and forwards
+//! the request over a separately verified TLS connection to a configured
+//! upstream. The sandboxed application never holds the upstream credential;
+//! the gateway never leaves the host.
 //!
 //! ## Why a separate process
 //!
@@ -48,6 +50,7 @@ pub mod config;
 pub mod http;
 pub mod inject;
 pub mod proxy;
+pub mod script;
 
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;

@@ -258,3 +258,13 @@ The concrete decisions taken, beyond what the sections above prescribe:
   placeholder rules, 403 for unconfigured authorities, relayed-not-followed
   redirects, EPERM for direct egress, automatic proxy-variable seeding, and
   token absence from the guest environment and gateway logs.
+
+## Follow-up: Scripted Policies (Stage 27)
+
+The declarative `inject`/`replace` modes generalize into a per-route,
+sandboxed Lua hook (`mode = script`) for business-owned traffic rules —
+method/path gates and arbitrary header rewrites fed by host-side secrets.
+The route table stays the security boundary; the hook runs behind it, fails
+closed, and cannot touch authority or framing headers. Design, hook
+contract, and sandbox rules:
+[`egress-scripting.md`](egress-scripting.md).

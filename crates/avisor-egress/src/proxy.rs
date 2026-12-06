@@ -29,11 +29,12 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 
 use crate::ca::CaAuthority;
-use crate::config::{Config, Route};
+use crate::config::{Config, Mode, Route};
 use crate::http::{
     self, BodyFraming, RequestHead, ResponseHead,
 };
 use crate::inject::{self, Credential};
+use crate::script::{self, Decision};
 
 /// Maximum concurrent proxied connections (design doc: bounded connections).
 const MAX_CONNECTIONS: usize = 64;
@@ -51,12 +52,20 @@ macro_rules! log {
     };
 }
 
+/// A route's per-request policy engine.
+enum Inspector {
+    /// Declarative inject/replace with the loaded token.
+    Token(Credential),
+    /// A Lua hook; each connection builds its own VM from this definition.
+    Script(script::ScriptDef),
+}
+
 /// One admitted route with its loaded secrets and upstream TLS config.
 struct RouteContext {
     /// The parsed route policy.
     route: Route,
-    /// The route's loaded credential.
-    credential: Credential,
+    /// The route's policy engine.
+    inspector: Inspector,
     /// Upstream TLS client configuration (roots from `upstream_ca`).
     tls_client: Arc<rustls::ClientConfig>,
 }
@@ -72,11 +81,21 @@ pub struct Context {
 }
 
 impl Context {
-    /// Load per-route credentials and upstream root stores.
+    /// Load per-route credentials/scripts and upstream root stores.
     pub fn new(config: Config, authority: CaAuthority) -> Result<Self, String> {
         let mut routes = Vec::new();
         for route in config.routes {
-            let credential = Credential::load(&route)?;
+            // A broken script or unreadable secret must fail here, at
+            // startup — never as a serving-time surprise on the first
+            // request of a sandbox run.
+            let inspector = match &route.mode {
+                Mode::Script { script, secrets } => {
+                    Inspector::Script(script::ScriptDef::load(&route.host, script, secrets)?)
+                }
+                Mode::Inject { .. } | Mode::Replace { .. } => {
+                    Inspector::Token(Credential::load(&route)?)
+                }
+            };
             let roots = crate::ca::root_store_from_pem(&route.upstream_ca)?;
             let tls_client = Arc::new(
                 rustls::ClientConfig::builder()
@@ -85,7 +104,7 @@ impl Context {
             );
             routes.push(RouteContext {
                 route,
-                credential,
+                inspector,
                 tls_client,
             });
         }
@@ -178,13 +197,40 @@ fn write_plain_response(
     Ok(())
 }
 
-/// Write a small error response inside the established TLS tunnel.
-fn write_tunnel_response<W: Write>(writer: &mut W, status: u16, reason: &str) -> io::Result<()> {
+/// Write a small error response inside the established TLS tunnel. A script
+/// deny may carry a short body for the guest; gateway refusals pass `None`.
+fn write_tunnel_response<W: Write>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    body: Option<&str>,
+) -> io::Result<()> {
+    let body = body.unwrap_or("");
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
     writer.write_all(head.as_bytes())?;
+    writer.write_all(body.as_bytes())?;
     writer.flush()
+}
+
+/// A canonical reason phrase for the statuses a script may return; anything
+/// else gets a neutral word (the phrase is cosmetic per RFC 9112 §4.1).
+fn reason_for(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Denied",
+    }
 }
 
 /// Bind the gateway listener with `SO_REUSEADDR`.
@@ -332,6 +378,17 @@ fn handle_connection(mut stream: TcpStream, context: &Context, transparent: bool
     let mut client = BufReader::new(tls_stream);
 
     // Phase 3: one validated, injected request at a time until close.
+    //
+    // A scripted route gets its Lua VM here: one per connection, so
+    // keep-alive requests share script globals and nothing crosses
+    // connections. VM creation re-executes the (startup-validated) script;
+    // a failure now is environmental (memory) and fails the connection.
+    let mut vm = match &route.inspector {
+        Inspector::Script(def) => {
+            Some(script::Vm::new(def).map_err(io::Error::other)?)
+        }
+        Inspector::Token(_) => None,
+    };
     let mut upstream: Option<BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>> =
         None;
     loop {
@@ -351,22 +408,47 @@ fn handle_connection(mut stream: TcpStream, context: &Context, transparent: bool
             && http::host_header_matches(hosts[0], &route.route.host, route.route.port);
         if !authority_ok {
             log!("{} {} -> 421 (Host disagrees with tunnel)", request.method, request.target);
-            write_tunnel_response(client.get_mut(), 421, "Misdirected Request")?;
+            write_tunnel_response(client.get_mut(), 421, "Misdirected Request", None)?;
             return Ok(());
         }
         if !request.target.starts_with(&route.route.path_prefix) {
             log!("{} {} -> 403 (path outside route)", request.method, request.target);
-            write_tunnel_response(client.get_mut(), 403, "Forbidden")?;
+            write_tunnel_response(client.get_mut(), 403, "Forbidden", None)?;
             return Ok(());
         }
-        if let Err(reject) = inject::apply(&route.route, &mut request, &route.credential) {
-            log!(
-                "{} {} -> 403 ({reject:?})",
-                request.method,
-                request.target
-            );
-            write_tunnel_response(client.get_mut(), 403, "Forbidden")?;
-            return Ok(());
+        // The route's policy engine: declarative injection or the Lua hook.
+        // Both run after the gateway's own admission checks and before the
+        // framing parse, and both fail closed (no upstream request).
+        match &route.inspector {
+            Inspector::Token(credential) => {
+                if let Err(reject) = inject::apply(&route.route, &mut request, credential) {
+                    log!(
+                        "{} {} -> 403 ({reject:?})",
+                        request.method,
+                        request.target
+                    );
+                    write_tunnel_response(client.get_mut(), 403, "Forbidden", None)?;
+                    return Ok(());
+                }
+            }
+            Inspector::Script(_) => {
+                let vm = vm.as_mut().expect("script route has a VM");
+                match vm.on_request(&route.route.host, &mut request) {
+                    Decision::Allow => {
+                        log!("{} {} -> script allow", request.method, request.target);
+                    }
+                    Decision::Deny { status, body } => {
+                        log!("{} {} -> {} (script deny)", request.method, request.target, status);
+                        write_tunnel_response(
+                            client.get_mut(),
+                            status,
+                            reason_for(status),
+                            body.as_deref(),
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         // Dial the upstream on first use (one connection per tunnel,
@@ -376,7 +458,7 @@ fn handle_connection(mut stream: TcpStream, context: &Context, transparent: bool
                 Ok(stream) => upstream = Some(BufReader::new(stream)),
                 Err(error) => {
                     log!("upstream dial failed: {error}");
-                    write_tunnel_response(client.get_mut(), 502, "Bad Gateway")?;
+                    write_tunnel_response(client.get_mut(), 502, "Bad Gateway", None)?;
                     return Ok(());
                 }
             }

@@ -3707,3 +3707,209 @@ print('transparent policy ok')
     assert_eq!(out.trim(), "transparent policy ok");
     assert_eq!(std::fs::read_to_string(&upstream_log).unwrap(), forwarded);
 }
+
+/// Stage 27: scripted egress policies (docs/design/egress-scripting.md). A
+/// per-route Lua hook gates requests (method and path switches) and rewrites
+/// headers (credential from `secrets`, added and deleted headers), and a
+/// broken script fails closed with 502 — all without the token ever entering
+/// the sandbox. Same local-upstream discipline as stage26: no real provider.
+#[test]
+fn stage27_scripted_egress_policy_gates_and_rewrites() {
+    if !run_ok("sudo", &["-n", "true"])
+        || !run_ok("ip", &["-V"])
+        || !run_ok("curl", &["--version"])
+        || !run_ok("python3", &["--version"])
+        || !run_ok("openssl", &["version"])
+    {
+        eprintln!("SKIP: stage27 needs passwordless sudo, iproute2, curl, python3, openssl");
+        return;
+    }
+    // Own subnet/tag/ports so this test can run in parallel with stage26.
+    let Some(veth) = VethPair::setup("s", "10.204.0") else {
+        return;
+    };
+    let dir = fixture_dir().join("egress27");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path_of = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (ca, ca_key) = (path_of("ca.pem"), path_of("ca-key.pem"));
+    let (up_cert, up_key, csr) = (path_of("upstream.pem"), path_of("upstream-key.pem"), path_of("upstream.csr"));
+    let ok = run_ok("openssl", &["req", "-x509", "-newkey", "rsa:2048", "-keyout", &ca_key, "-out", &ca, "-days", "1", "-nodes", "-subj", "/CN=avisor egress27 test CA"])
+        && run_ok("openssl", &["req", "-newkey", "rsa:2048", "-keyout", &up_key, "-out", &csr, "-nodes", "-subj", "/CN=upstream.test", "-addext", "subjectAltName=DNS:upstream.test"])
+        && run_ok("openssl", &["x509", "-req", "-in", &csr, "-CA", &ca, "-CAkey", &ca_key, "-CAcreateserial", "-out", &up_cert, "-days", "1", "-copy_extensions", "copy"]);
+    assert!(ok, "openssl certificate generation failed");
+
+    // The synthetic credential lives only in this host-side file; the script
+    // reads it through the read-only `secrets` table.
+    let token = "stage27-synthetic-token-b41c8e";
+    let token_file = path_of("token");
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
+
+    // The business policy: GET under /v1/ only; inject the credential, add a
+    // tenant header, strip a tracking header.
+    let policy_lua = path_of("policy.lua");
+    std::fs::write(
+        &policy_lua,
+        r#"function on_request(req)
+  if req.method ~= "GET" then
+    return { action = "deny", status = 405 }
+  end
+  if not req.path:match("^/v1/") then
+    return { action = "deny", status = 403, body = "path not allowed" }
+  end
+  req.headers["x-api-key"] = secrets.token
+  req.headers["x-tenant"] = "stage27"
+  req.headers["x-remove-me"] = nil
+  return { action = "allow" }
+end
+"#,
+    )
+    .unwrap();
+    // A policy that reaches for the sandboxed `io` library: must fail closed.
+    let broken_lua = path_of("broken.lua");
+    std::fs::write(
+        &broken_lua,
+        "function on_request(req)\n  io.open(\"/etc/passwd\")\n  return { action = \"allow\" }\nend\n",
+    )
+    .unwrap();
+
+    let config = path_of("gateway.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "listen = 10.204.0.1:8443\n\n[[route]]\nhost = script.test\nport = 9444\nupstream = 127.0.0.1:9444\nupstream_name = upstream.test\nupstream_ca = {ca}\nmode = script\nscript = {policy_lua}\nsecret token = {token_file}\nallow_addr = 127.0.0.0/8\n\n[[route]]\nhost = broken.test\nport = 9444\nupstream = 127.0.0.1:9444\nupstream_name = upstream.test\nupstream_ca = {ca}\nmode = script\nscript = {broken_lua}\nallow_addr = 127.0.0.0/8\n"
+        ),
+    )
+    .unwrap();
+
+    // The upstream logs one line per request: path, X-Api-Key count, exact
+    // token match, the X-Tenant value, and how many X-Remove-Me copies
+    // survived. do_POST aliases do_GET so a method-gate leak would show up
+    // as an unexpected log line rather than an error page.
+    let upstream_log = path_of("upstream.log");
+    let upstream_py = path_of("upstream.py");
+    std::fs::write(
+        &upstream_py,
+        r#"import http.server, ssl, sys
+LOG, TOKEN, CERT, KEY = sys.argv[1:5]
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        keys = self.headers.get_all("X-Api-Key") or []
+        removed = self.headers.get_all("X-Remove-Me") or []
+        tenant = self.headers.get("X-Tenant") or "-"
+        with open(LOG, "a") as f:
+            f.write("PATH %s COUNT %d TOKEN %d TENANT %s REMOVE %d\n" % (
+                self.path, len(keys), int(keys == [TOKEN]), tenant, len(removed)))
+        body = b"scripted-marker\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_POST = do_GET
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 9444), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(CERT, KEY)
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"#,
+    )
+    .unwrap();
+    let server = Command::new("python3")
+        .arg(&upstream_py)
+        .arg(&upstream_log)
+        .arg(token)
+        .arg(&up_cert)
+        .arg(&up_key)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn upstream");
+    let _server = ServerGuard(server);
+    assert!(wait_for_port("127.0.0.1", 9444), "upstream did not start");
+
+    let run_egress = |args: &[&str]| -> (String, String, i32) {
+        let avisor = env!("CARGO_BIN_EXE_avisor");
+        let mut cmd = Command::new("sudo");
+        cmd.arg("-n").arg(avisor);
+        cmd.arg("run")
+            .arg("--net")
+            .arg(veth.net_spec())
+            .arg("--egress")
+            .arg(&config);
+        cmd.arg(args[0]).args(&args[1..]);
+        let child = cmd
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn avisor");
+        collect_sandbox(child, Duration::from_secs(30))
+    };
+
+    // 1. The script rewrites the request: the upstream sees exactly one
+    //    credential header (equal to the token), the tenant header, and no
+    //    trace of the deleted header — even though the client sent junk
+    //    credentials and the tracking header.
+    let (out, err, code) = run_egress(&[
+        "/usr/bin/curl", "-sS",
+        "-H", "X-Api-Key: client-junk-a",
+        "-H", "X-Api-Key: client-junk-b",
+        "-H", "X-Remove-Me: tracker",
+        "https://script.test:9444/v1/data",
+    ]);
+    assert_eq!(code, 0, "scripted run failed; stderr:\n{err}");
+    assert!(out.contains("scripted-marker"), "unexpected body: {out}");
+    let log = std::fs::read_to_string(&upstream_log).unwrap();
+    assert_eq!(
+        log, "PATH /v1/data COUNT 1 TOKEN 1 TENANT stage27 REMOVE 0\n",
+        "upstream must see the scripted rewrite exactly once"
+    );
+
+    // 2. The path switch denies /admin with the script's status and body,
+    //    and no upstream request is made.
+    let (out, err, code) = run_egress(&[
+        "/usr/bin/curl", "-sS", "-w", "\\n%{http_code}", "https://script.test:9444/admin/status",
+    ]);
+    assert_eq!(code, 0, "deny run failed; stderr:\n{err}");
+    assert!(
+        out.contains("path not allowed") && out.trim_end().ends_with("403"),
+        "expected the scripted 403 with its body: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&upstream_log).unwrap(),
+        log,
+        "a denied request must not reach the upstream"
+    );
+
+    // 3. The method switch denies POST with 405.
+    let (out, err, code) = run_egress(&[
+        "/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+        "-X", "POST", "https://script.test:9444/v1/data",
+    ]);
+    assert_eq!(code, 0, "method-gate run failed; stderr:\n{err}");
+    assert_eq!(out.trim(), "405", "POST must be denied by the method gate");
+    assert_eq!(std::fs::read_to_string(&upstream_log).unwrap(), log);
+
+    // 4. A policy that touches the sandboxed `io` library fails closed: the
+    //    client gets a 502 and the upstream sees nothing.
+    let (out, err, code) = run_egress(&[
+        "/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://broken.test:9444/v1/data",
+    ]);
+    assert_eq!(code, 0, "broken-script run failed; stderr:\n{err}");
+    assert_eq!(out.trim(), "502", "a broken policy must fail closed");
+    assert_eq!(std::fs::read_to_string(&upstream_log).unwrap(), log);
+    assert!(
+        err.contains("script on broken.test"),
+        "the gateway log must name the failing route: {err}"
+    );
+
+    // 5. Hygiene: the token is in neither the guest environment nor the
+    //    gateway log (the script reads it through `secrets` only).
+    let (out, err, code) = run_egress(&["/usr/bin/env"]);
+    assert_eq!(code, 0, "env run failed; stderr:\n{err}");
+    assert!(!out.contains(token), "token leaked into the guest environment");
+    assert!(!err.contains(token), "token leaked into the gateway log");
+}
