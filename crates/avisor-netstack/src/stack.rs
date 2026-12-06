@@ -87,6 +87,10 @@ pub struct NetStack {
     local_udp_only: bool,
     /// Bounded reply queues keyed by socket handle, shared across fd aliases.
     local_udp: HashMap<SocketHandle, VecDeque<(Vec<u8>, SocketAddr)>>,
+    /// Trusted ingress prefixes (transparent egress) awaiting the TCP
+    /// handshake: flushed ahead of all guest bytes once established, so the
+    /// gateway's `AVISOR-DST` line can never be reordered after guest data.
+    pending_prefix: HashMap<SocketHandle, Vec<u8>>,
 }
 
 /// UDP may drop datagrams under pressure; do not let slow readers accumulate
@@ -157,6 +161,7 @@ impl NetStack {
             next_ephemeral: 49152,
             local_udp_only: false,
             local_udp: HashMap::new(),
+            pending_prefix: HashMap::new(),
         })
     }
 
@@ -288,6 +293,7 @@ impl NetStack {
         h: SocketHandle,
         ip: std::net::IpAddr,
         port: u16,
+        prefix: Option<Vec<u8>>,
     ) -> Result<(), i32> {
         let local_port = self.ephemeral_port();
         self.sockets
@@ -301,6 +307,9 @@ impl NetStack {
                 tcp::ConnectError::InvalidState => libc::EISCONN,
                 tcp::ConnectError::Unaddressable => libc::EADDRNOTAVAIL,
             })?;
+        if let Some(bytes) = prefix {
+            self.pending_prefix.insert(h, bytes);
+        }
         self.poll_once();
         Ok(())
     }
@@ -390,6 +399,12 @@ impl NetStack {
             return Ok(Some(0));
         }
         self.poll_once();
+        // A pending ingress prefix must reach the wire before any guest
+        // byte; report "no room" until it is fully queued so the caller's
+        // retry path preserves stream order.
+        if !self.flush_prefix(h)? {
+            return Ok(None);
+        }
         let socket = self.sockets.get_mut::<tcp::Socket>(h);
         match socket.send_slice(data) {
             Ok(n) if n > 0 => {
@@ -397,6 +412,32 @@ impl NetStack {
                 Ok(Some(n))
             }
             Ok(_) => Ok(None),
+            Err(tcp::SendError::InvalidState) => Err(libc::EPIPE),
+        }
+    }
+
+    /// Flush a connection's pending trusted prefix; `true` when nothing
+    /// remains queued (including "never had one").
+    fn flush_prefix(&mut self, h: SocketHandle) -> Result<bool, i32> {
+        let Some(mut prefix) = self.pending_prefix.remove(&h) else {
+            return Ok(true);
+        };
+        let socket = self.sockets.get_mut::<tcp::Socket>(h);
+        if socket.state() != tcp::State::Established {
+            // Handshake still running: keep waiting, guest data included.
+            self.pending_prefix.insert(h, prefix);
+            return Ok(false);
+        }
+        match socket.send_slice(&prefix) {
+            Ok(n) if n >= prefix.len() => {
+                self.poll_once();
+                Ok(true)
+            }
+            Ok(n) => {
+                prefix.drain(..n);
+                self.pending_prefix.insert(h, prefix);
+                Ok(false)
+            }
             Err(tcp::SendError::InvalidState) => Err(libc::EPIPE),
         }
     }
@@ -463,6 +504,7 @@ impl NetStack {
     /// Remove the socket from the set (after close/abort).
     pub fn remove(&mut self, h: SocketHandle) {
         self.local_udp.remove(&h);
+        self.pending_prefix.remove(&h);
         self.sockets.remove(h);
     }
 

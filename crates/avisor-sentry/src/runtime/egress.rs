@@ -35,12 +35,23 @@ pub struct EgressHandle {
     pub ca_pem: Vec<u8>,
     /// The address the gateway listens on (the guest's only egress target).
     pub listen: SocketAddr,
-    /// Synthetic HTTPS address and DNS hostname; absent for CONNECT mode.
-    pub transparent: Option<(Ipv4Addr, String)>,
+    /// Transparent-mode metadata; absent for CONNECT mode.
+    pub transparent: Option<TransparentInfo>,
+}
+
+/// Transparent-mode facts from the gateway handshake: the pool base policy
+/// DNS allocates synthetic addresses from, and every approved route
+/// identity (`host`, `port`) it may answer for (design doc: Milestone 3).
+#[derive(Clone, Debug)]
+pub struct TransparentInfo {
+    /// First synthetic address of the per-sandbox pool.
+    pub pool_base: Ipv4Addr,
+    /// Approved route identities, in config order.
+    pub routes: Vec<(String, u16)>,
 }
 
 /// Public gateway startup metadata: CA, bound address, and optional DNS mapping.
-type Handshake = (Vec<u8>, SocketAddr, Option<(Ipv4Addr, String)>);
+type Handshake = (Vec<u8>, SocketAddr, Option<TransparentInfo>);
 
 /// Fork the gateway and wait for its handshake.
 /// `tap_guest` is the isolated TAP's guest IPv4 address when available;
@@ -202,18 +213,49 @@ fn parse_handshake(buf: &[u8]) -> io::Result<Option<Handshake>> {
             None => return Ok(None),
         }
     };
-    let synthetic = match lines.next() {
+    let transparent = match lines.next() {
         Some("EXPLICIT\n") => None,
         Some(line) => {
-            let (address, host) = line.strip_prefix("SYNTHETIC ")
-                .and_then(|value| value.trim_end_matches('\n').split_once(' '))
-                .filter(|(_, host)| !host.is_empty() && !host.contains(char::is_whitespace))
-                .ok_or_else(|| invalid("bad egress ingress mode"))?;
-            Some((address.parse().map_err(|_| invalid("bad synthetic address"))?, host.into()))
+            let base = line
+                .strip_prefix("TRANSPARENT ")
+                .map(|value| value.trim_end_matches('\n'))
+                .ok_or_else(|| invalid("bad egress ingress mode"))?
+                .parse::<Ipv4Addr>()
+                .map_err(|_| invalid("bad pool base address"))?;
+            // One ROUTE line per approved identity, then END: the list is
+            // length-prefixed by its terminator so a partial stream read
+            // (Ok(None) below) can never be mistaken for a complete list.
+            let mut routes = Vec::new();
+            loop {
+                match lines.next() {
+                    Some("END\n") => break,
+                    Some(route) => {
+                        let (host, port) = route
+                            .strip_prefix("ROUTE ")
+                            .and_then(|value| value.trim_end_matches('\n').rsplit_once(' '))
+                            .filter(|(host, _)| {
+                                !host.is_empty() && !host.contains(char::is_whitespace)
+                            })
+                            .ok_or_else(|| invalid("bad egress ROUTE line"))?;
+                        let port = port
+                            .parse::<u16>()
+                            .map_err(|_| invalid("bad egress ROUTE port"))?;
+                        routes.push((host.to_string(), port));
+                    }
+                    None => return Ok(None),
+                }
+            }
+            if routes.is_empty() {
+                return Err(invalid("transparent egress without routes"));
+            }
+            Some(TransparentInfo {
+                pool_base: base,
+                routes,
+            })
         }
         None => return Ok(None),
     };
-    Ok(Some((pem.into_bytes(), listen, synthetic)))
+    Ok(Some((pem.into_bytes(), listen, transparent)))
 }
 
 impl Drop for EgressHandle {

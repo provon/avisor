@@ -20,7 +20,7 @@
 //!
 //! Logging never includes tokens, placeholders, or credential header values.
 
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -320,6 +320,87 @@ fn sockaddr_of(addr: SocketAddr) -> (i32, libc::sockaddr_storage, libc::socklen_
     }
 }
 
+/// A transport that replays bytes consumed past the transparent-ingress
+/// prefix before reading from the socket: the guest's TLS ClientHello can
+/// arrive in the same segment as the trusted prefix line, and dropping it
+/// would hang the handshake.
+struct PrefixedStream {
+    /// Bytes read past the prefix line, replayed first.
+    leftover: std::io::Cursor<Vec<u8>>,
+    /// The real socket.
+    stream: TcpStream,
+}
+
+impl Read for PrefixedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let replayed = self.leftover.read(buf)?;
+        if replayed > 0 {
+            return Ok(replayed);
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for PrefixedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Read the Sentry's trusted ingress prefix (`AVISOR-DST <host> <port>\n`)
+/// on a transparent-mode connection and select the route from *our* config.
+///
+/// The prefix is trustworthy because the guest cannot open a raw connection
+/// to this listener at all — the Sentry's egress policy refuses it with
+/// `EPERM` — so every accepted connection arrived through the Sentry's
+/// mapping path, which writes the prefix from its own name↔address table
+/// (never from guest bytes). Returns the route plus any bytes read past the
+/// line (the start of the TLS ClientHello), or `None` after answering
+/// nothing — a pre-TLS peer gets a close, not a plaintext error.
+fn read_dst_prefix<'a>(
+    stream: &mut TcpStream,
+    context: &'a Context,
+) -> io::Result<Option<(&'a RouteContext, Vec<u8>)>> {
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 512];
+    let line_end = loop {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            break pos;
+        }
+        // The prefix line is a few dozen bytes; anything longer is not a
+        // Sentry prefix, so stop rather than buffer a guest flood.
+        if buf.len() > 512 {
+            log!("transparent ingress: oversized prefix, closing");
+            return Ok(None);
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None); // peer went away before the prefix
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let parsed = std::str::from_utf8(&buf[..line_end])
+        .ok()
+        .map(str::trim_end)
+        .and_then(|line| line.strip_prefix("AVISOR-DST "))
+        .and_then(|rest| rest.rsplit_once(' '))
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)));
+    let Some((host, port)) = parsed else {
+        log!("transparent ingress: malformed prefix, closing");
+        return Ok(None);
+    };
+    let Some(route) = context.route_for(host, port) else {
+        log!("AVISOR-DST {host}:{port} -> close (no route)");
+        return Ok(None);
+    };
+    log!("AVISOR-DST {host}:{port} -> route admitted");
+    Ok(Some((route, buf[line_end + 1..].to_vec())))
+}
+
 /// The full per-connection flow; errors close both sides.
 fn admit_connect<'a>(
     stream: &mut TcpStream,
@@ -354,27 +435,36 @@ fn handle_connection(mut stream: TcpStream, context: &Context, transparent: bool
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     stream.set_write_timeout(Some(IDLE_TIMEOUT))?;
     stream.set_nodelay(true).ok();
-    let route = if transparent {
-        // Startup permits exactly one route. The listener fixes the identity;
-        // neither client SNI nor HTTP Host can select another credential.
-        &context.routes[0]
+    // Route selection: explicit mode asks the client (CONNECT authority,
+    // checked against the route table); transparent mode reads the Sentry's
+    // trusted prefix. Both end at the same per-route flow below.
+    let (route, leftover) = if transparent {
+        match read_dst_prefix(&mut stream, context)? {
+            Some((route, leftover)) => (route, leftover),
+            None => return Ok(()),
+        }
     } else {
         let Some(route) = admit_connect(&mut stream, context)? else {
             return Ok(());
         };
-        route
+        (route, Vec::new())
     };
 
     // Phase 2: TLS termination with the tunnel host's certificate. The
     // resolver refuses a mismatched SNI, so a completed handshake means the
-    // TLS name agrees with the tunnel authority.
+    // TLS name agrees with the tunnel authority — in transparent mode this
+    // is what forces the guest's SNI to match the Sentry-assigned route.
     let tls_config = context
         .authority
         .server_config_for(&route.route.host)
         .map_err(io::Error::other)?;
     let server_conn = rustls::ServerConnection::new(tls_config)
         .map_err(io::Error::other)?;
-    let tls_stream = rustls::StreamOwned::new(server_conn, stream);
+    let transport = PrefixedStream {
+        leftover: std::io::Cursor::new(leftover),
+        stream,
+    };
+    let tls_stream = rustls::StreamOwned::new(server_conn, transport);
     let mut client = BufReader::new(tls_stream);
 
     // Phase 3: one validated, injected request at a time until close.

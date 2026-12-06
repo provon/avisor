@@ -139,9 +139,11 @@ pub struct ContainerSpec {
     /// The gateway's listen address — the only destination the guest's
     /// egress policy permits (Stage 26; filled from the gateway handshake).
     pub egress_allow: Option<(std::net::IpAddr, u16)>,
-    /// Synthetic HTTPS address and hostname reported by a transparent gateway.
-    /// Requires `egress_allow`; preparation installs its policy DNS resolver.
-    pub egress_transparent: Option<(std::net::Ipv4Addr, String)>,
+    /// Transparent-mode metadata reported by the gateway handshake: the
+    /// synthetic pool base and every approved route identity (Milestones
+    /// 2–3). Requires `egress_allow`; preparation installs policy DNS and
+    /// strips inherited proxy variables.
+    pub egress_transparent: Option<crate::egress_spawn::TransparentInfo>,
 }
 
 /// The materialized container environment: a validated spec plus everything
@@ -353,11 +355,9 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         // Stage 26: with a gateway configured, the guest may reach only the
         // gateway; without one, egress stays open (pre-Stage-26 behavior).
         egress: match (gateway, transparent) {
-            (Some(gateway), Some((synthetic, hostname))) => crate::egress::EgressPolicy::Transparent {
-                synthetic,
-                gateway,
-                hostname,
-            },
+            (Some(gateway), Some(info)) => crate::egress::EgressPolicy::Transparent(
+                crate::egress::TransparentEgress::new(gateway, info.pool_base, info.routes),
+            ),
             (Some(addr), None) => crate::egress::EgressPolicy::AllowOnly(vec![(addr.ip(), addr.port())]),
             (None, _) => crate::egress::EgressPolicy::Open,
         },

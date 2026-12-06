@@ -3913,3 +3913,176 @@ server.serve_forever()
     assert!(!out.contains(token), "token leaked into the guest environment");
     assert!(!err.contains(token), "token leaked into the gateway log");
 }
+
+/// Stage 28: multi-route transparent egress (design doc Milestone 3). Two
+/// approved hostnames share one transparent gateway: policy DNS allocates a
+/// distinct synthetic address per name from the pool, each mapped connection
+/// carries its route identity to the gateway as the Sentry-written
+/// `AVISOR-DST` prefix, and each route injects its own credential — with no
+/// proxy configuration and no `synthetic_ip` key (the pool base is the
+/// default). Same synthetic-token, local-upstream discipline as stage26/27.
+#[test]
+fn stage28_multi_route_transparent_egress() {
+    if !run_ok("sudo", &["-n", "true"])
+        || !run_ok("ip", &["-V"])
+        || !run_ok("curl", &["--version"])
+        || !run_ok("python3", &["--version"])
+        || !run_ok("openssl", &["version"])
+    {
+        eprintln!("SKIP: stage28 needs passwordless sudo, iproute2, curl, python3, openssl");
+        return;
+    }
+    let Some(tap) = TapGuard::setup("m", "10.205.0") else {
+        return;
+    };
+    let dir = fixture_dir().join("egress28");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path_of = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (ca, ca_key) = (path_of("ca.pem"), path_of("ca-key.pem"));
+    let (up_cert, up_key, csr) = (path_of("upstream.pem"), path_of("upstream-key.pem"), path_of("upstream.csr"));
+    let ok = run_ok("openssl", &["req", "-x509", "-newkey", "rsa:2048", "-keyout", &ca_key, "-out", &ca, "-days", "1", "-nodes", "-subj", "/CN=avisor egress28 test CA"])
+        && run_ok("openssl", &["req", "-newkey", "rsa:2048", "-keyout", &up_key, "-out", &csr, "-nodes", "-subj", "/CN=upstream.test", "-addext", "subjectAltName=DNS:upstream.test"])
+        && run_ok("openssl", &["x509", "-req", "-in", &csr, "-CA", &ca, "-CAkey", &ca_key, "-CAcreateserial", "-out", &up_cert, "-days", "1", "-copy_extensions", "copy"]);
+    assert!(ok, "openssl certificate generation failed");
+
+    // One synthetic credential per route: cross-route leakage is observable.
+    let (token_a, token_b) = ("stage28-alpha-token-aa11", "stage28-beta-token-bb22");
+    let (token_a_file, token_b_file) = (path_of("token-a"), path_of("token-b"));
+    std::fs::write(&token_a_file, format!("{token_a}\n")).unwrap();
+    std::fs::write(&token_b_file, format!("{token_b}\n")).unwrap();
+
+    // Transparent mode via the new switch alone: the pool base defaults to
+    // 198.18.0.1 (no synthetic_ip key anywhere).
+    let config = path_of("gateway.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "listen = 10.205.0.1:8443\ntransparent = true\n\n[[route]]\nhost = alpha.test\nport = 443\nupstream = 127.0.0.1:9448\nupstream_name = upstream.test\nupstream_ca = {ca}\nheader = X-Api-Key\nmode = inject\ntoken_file = {token_a_file}\nallow_addr = 127.0.0.0/8\n\n[[route]]\nhost = beta.test\nport = 443\nupstream = 127.0.0.1:9448\nupstream_name = upstream.test\nupstream_ca = {ca}\nheader = X-Api-Key\nmode = inject\ntoken_file = {token_b_file}\nallow_addr = 127.0.0.0/8\n"
+        ),
+    )
+    .unwrap();
+
+    // One upstream for both routes; the log line records the Host header so
+    // the test can prove each route's credential reached only its own name.
+    let upstream_log = path_of("upstream.log");
+    let upstream_py = path_of("upstream.py");
+    std::fs::write(
+        &upstream_py,
+        r#"import http.server, ssl, sys
+LOG, TOKEN_A, TOKEN_B, CERT, KEY = sys.argv[1:6]
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        keys = self.headers.get_all("X-Api-Key") or []
+        which = "A" if keys == [TOKEN_A] else "B" if keys == [TOKEN_B] else "-"
+        with open(LOG, "a") as f:
+            f.write("HOST %s PATH %s TOKEN %s COUNT %d\n" % (
+                self.headers.get("Host"), self.path, which, len(keys)))
+        body = b"multi-marker\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 9448), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(CERT, KEY)
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"#,
+    )
+    .unwrap();
+    let server = Command::new("python3")
+        .arg(&upstream_py)
+        .arg(&upstream_log)
+        .arg(token_a)
+        .arg(token_b)
+        .arg(&up_cert)
+        .arg(&up_key)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn upstream");
+    let _server = ServerGuard(server);
+    assert!(wait_for_port("127.0.0.1", 9448), "upstream did not start");
+
+    let tap_spec = format!("tap:{}=10.205.0.2/30", tap.name);
+    let run_tap = |args: &[&str]| -> (String, String, i32) {
+        // A user-owned TAP needs no sudo (the Milestone-2 launch rule).
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_avisor"));
+        cmd.arg("run")
+            .arg("--net")
+            .arg(&tap_spec)
+            .arg("--egress")
+            .arg(&config);
+        cmd.arg(args[0]).args(&args[1..]);
+        let child = cmd
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn avisor");
+        collect_sandbox(child, Duration::from_secs(30))
+    };
+
+    // 1. The pool: each approved name gets its own stable synthetic address,
+    //    unknown names stay NXDOMAIN, mapped connects keep the synthetic
+    //    peer, unapproved ports and the gateway listener itself are EPERM,
+    //    and no proxy variables are seeded.
+    let (out, err, code) = run_tap(&["/usr/bin/python3", "-c", r#"
+import errno, os, socket
+assert all(key.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy') for key in os.environ), os.environ
+alpha = socket.gethostbyname('alpha.test')
+beta = socket.gethostbyname('beta.test')
+assert alpha != beta, (alpha, beta)
+for ip in (alpha, beta):
+    assert ip.startswith('198.18.') or ip.startswith('198.19.'), ip
+assert socket.gethostbyname('alpha.test') == alpha, 'allocation must be stable'
+try:
+    socket.gethostbyname('other.test')
+except socket.gaierror as error:
+    assert error.errno == socket.EAI_NONAME, error
+else:
+    raise AssertionError('unapproved name resolved')
+with socket.create_connection((alpha, 443), timeout=5) as conn:
+    assert conn.getpeername() == (alpha, 443), conn.getpeername()
+for peer in [(alpha, 444), ('10.205.0.1', 8443)]:
+    try:
+        socket.create_connection(peer, timeout=5)
+    except PermissionError as error:
+        assert error.errno == errno.EPERM, error
+    else:
+        raise AssertionError('%s was reachable' % (peer,))
+print('pool ok')
+"#]);
+    assert_eq!(code, 0, "pool checks failed; stderr:\n{err}");
+    assert_eq!(out.trim(), "pool ok");
+
+    // 2. Both routes work end to end, each with its own credential: the
+    //    upstream log shows alpha's token on alpha's Host and beta's on
+    //    beta's — the trusted prefix picked the route, never guest bytes.
+    let (out, err, code) = run_tap(&["/usr/bin/curl", "-sS", "https://alpha.test/v1/data"]);
+    assert_eq!(code, 0, "alpha run failed; stderr:\n{err}");
+    assert!(out.contains("multi-marker"), "{out}");
+    let (out, err, code) = run_tap(&["/usr/bin/curl", "-sS", "https://beta.test/v1/data"]);
+    assert_eq!(code, 0, "beta run failed; stderr:\n{err}");
+    assert!(out.contains("multi-marker"), "{out}");
+    let log = std::fs::read_to_string(&upstream_log).unwrap();
+    assert!(
+        log.contains("HOST alpha.test PATH /v1/data TOKEN A COUNT 1"),
+        "alpha must carry exactly token A: {log}"
+    );
+    assert!(
+        log.contains("HOST beta.test PATH /v1/data TOKEN B COUNT 1"),
+        "beta must carry exactly token B: {log}"
+    );
+
+    // 3. Hygiene: neither token appears in the guest environment or the
+    //    gateway log.
+    let (out, err, code) = run_tap(&["/usr/bin/env"]);
+    assert_eq!(code, 0, "env run failed; stderr:\n{err}");
+    assert!(!out.contains(token_a) && !out.contains(token_b), "token in guest env: {out}");
+    assert!(!err.contains(token_a) && !err.contains(token_b), "token in gateway log: {err}");
+}

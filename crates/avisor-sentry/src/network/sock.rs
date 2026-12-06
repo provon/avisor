@@ -1414,8 +1414,8 @@ impl Kernel {
                 Ok(Response::ReturnValue(0))
             }
             SockKind::Tcp => {
-                let target = match self.egress.tcp_target(sa.ip, sa.port) {
-                    Ok(target) => target,
+                let (target, prefix) = match self.egress.tcp_target(sa.ip, sa.port) {
+                    Ok(mapped) => mapped,
                     Err(error) => return Ok(Response::ReturnErrno(error)),
                 };
                 match entry.state {
@@ -1434,7 +1434,9 @@ impl Kernel {
                 let Some(ns) = net.as_mut() else {
                     return Ok(Response::ReturnErrno(errno::EAFNOSUPPORT));
                 };
-                if let Err(error) = ns.tcp_connect_start(handle, target.ip(), target.port()) {
+                // A transparent mapping carries its trusted ingress prefix
+                // into the netstack, which flushes it ahead of guest bytes.
+                if let Err(error) = ns.tcp_connect_start(handle, target.ip(), target.port(), prefix) {
                     return Ok(Response::ReturnErrno(error));
                 }
                 // Keep the logical destination for getpeername without

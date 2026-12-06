@@ -377,7 +377,7 @@ fn spawn_with_mode(mut prepared: crate::container::Prepared, managed: bool) -> i
     let netstack = match &prepared.net {
         Some(cfg) => {
             let mut stack = NetStack::new(cfg)?;
-            if matches!(prepared.egress, crate::egress::EgressPolicy::Transparent { .. }) {
+            if matches!(prepared.egress, crate::egress::EgressPolicy::Transparent(_)) {
                 stack.enable_local_udp();
             }
             Some(stack)

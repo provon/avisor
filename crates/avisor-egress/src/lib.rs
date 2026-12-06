@@ -99,13 +99,19 @@ fn run(
     let listen_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?;
-    let synthetic_ip = config.synthetic_ip;
-    let transparent = if let Some(address) = synthetic_ip {
+    // The approved route identities cross the handshake so the Sentry can
+    // build policy DNS and its mapping without ever parsing this config.
+    let route_ids: Vec<(String, u16)> = config
+        .routes
+        .iter()
+        .map(|route| (route.host.clone(), route.port))
+        .collect();
+    let transparent = if let Some(base) = config.transparent {
         let guest = guest.ok_or("transparent egress needs a dedicated TAP with a guest IPv4 address")?;
-        if address == guest || listen_addr.ip() == std::net::IpAddr::V4(guest) {
+        if base == guest || listen_addr.ip() == std::net::IpAddr::V4(guest) {
             return Err("guest IPv4 must differ from both egress addresses".into());
         }
-        Some((guest, config.routes[0].host.clone(), address))
+        Some((guest, base))
     } else {
         None
     };
@@ -123,8 +129,12 @@ fn run(
     hello.push_str(&context.ca_pem());
     hello.push_str("CA-PEM-END\n");
     hello.push_str(&format!("LISTEN {listen_addr}\n"));
-    if let Some((_, ref host, address)) = transparent {
-        hello.push_str(&format!("SYNTHETIC {address} {host}\n"));
+    if let Some((_, base)) = transparent {
+        hello.push_str(&format!("TRANSPARENT {base}\n"));
+        for (host, port) in &route_ids {
+            hello.push_str(&format!("ROUTE {host} {port}\n"));
+        }
+        hello.push_str("END\n");
     } else {
         hello.push_str("EXPLICIT\n");
     }
@@ -147,7 +157,7 @@ fn run(
 
     // The accept loop never returns (teardown is the watchdog's process
     // exit); `!` coerces to this function's Result tail.
-    proxy::accept_loop(listener, context, transparent.map(|(guest, _, _)| guest))
+    proxy::accept_loop(listener, context, transparent.map(|(guest, _)| guest))
 }
 
 #[cfg(test)]

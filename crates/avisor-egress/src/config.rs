@@ -39,14 +39,20 @@ use std::path::PathBuf;
 pub struct Config {
     /// Host-side address the proxy listens on (the veth/tap host address).
     pub listen: SocketAddr,
-    /// Guest-visible HTTPS address. When set, the Sentry serves virtual
-    /// policy DNS and the gateway accepts TLS directly instead of CONNECT.
-    pub synthetic_ip: Option<Ipv4Addr>,
+    /// Transparent-mode pool base. `Some` means the Sentry serves virtual
+    /// policy DNS and the gateway accepts `AVISOR-DST` prefixed raw TLS
+    /// instead of CONNECT; the value is the first synthetic address handed
+    /// out (design doc: Milestone 3's per-sandbox address pool).
+    pub transparent: Option<Ipv4Addr>,
     /// CA provisioning: ephemeral per-run, or loaded from files.
     pub ca: CaSource,
     /// Admitted routes; at least one is required.
     pub routes: Vec<Route>,
 }
+
+/// Default first synthetic address (design doc: the pool grows upward from
+/// here through 198.18.0.0/15).
+pub const DEFAULT_POOL_BASE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 
 /// Where the TLS-interception CA comes from.
 pub enum CaSource {
@@ -166,6 +172,7 @@ impl Config {
     /// Parse and validate the whole configuration; every error is fatal.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut listen: Option<SocketAddr> = None;
+        let mut transparent_flag = false;
         let mut synthetic_ip: Option<Ipv4Addr> = None;
         let mut ca_cert: Option<PathBuf> = None;
         let mut ca_key: Option<PathBuf> = None;
@@ -202,6 +209,13 @@ impl Config {
                     }
                     "ca_cert" => ca_cert = Some(PathBuf::from(value)),
                     "ca_key" => ca_key = Some(PathBuf::from(value)),
+                    "transparent" => {
+                        transparent_flag = match value {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(err(format!("transparent {value:?}: expected true or false"))),
+                        };
+                    }
                     "synthetic_ip" => {
                         if synthetic_ip.is_some() {
                             return Err(err("duplicate synthetic_ip".into()));
@@ -232,22 +246,33 @@ impl Config {
             .enumerate()
             .map(|(i, r)| r.finish(i))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(address) = synthetic_ip {
+        // Transparent mode: `transparent = true` selects it and `synthetic_ip`
+        // overrides the pool base; a bare `synthetic_ip` still implies the
+        // mode so Milestone-2 configs keep working (design doc: Milestone 3).
+        let transparent = if transparent_flag || synthetic_ip.is_some() {
+            let base = synthetic_ip.unwrap_or(DEFAULT_POOL_BASE);
             if !matches!(listen.ip(), IpAddr::V4(ip) if !ip.is_unspecified()
-                && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast() && ip != address)
-                || address.octets()[0] != 198
-                || !(18..=19).contains(&address.octets()[1])
+                && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast() && ip != base)
+                || base.octets()[0] != 198
+                || !(18..=19).contains(&base.octets()[1])
             {
-                return Err("transparent mode requires a concrete IPv4 listener and a distinct synthetic_ip in 198.18.0.0/15".into());
+                return Err("transparent mode requires a concrete IPv4 listener and a pool base in 198.18.0.0/15 distinct from it".into());
             }
-            if routes.len() != 1 || routes[0].port != 443 || !valid_name(&routes[0].host)
-            {
-                return Err("transparent mode requires one DNS hostname route on port 443".into());
+            // Policy DNS can only answer names: every route host must be a
+            // DNS hostname (no IP literals), on any port.
+            if let Some(route) = routes.iter().find(|r| !valid_name(&r.host)) {
+                return Err(format!(
+                    "transparent mode needs DNS hostname routes, got {:?}",
+                    route.host
+                ));
             }
-        }
+            Some(base)
+        } else {
+            None
+        };
         Ok(Self {
             listen,
-            synthetic_ip,
+            transparent,
             ca,
             routes,
         })

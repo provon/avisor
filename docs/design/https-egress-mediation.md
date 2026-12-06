@@ -167,6 +167,48 @@ connect, `EINPROGRESS`, `SO_ERROR`, and poll/epoll readiness through the existin
 reactor. Do not introduce guest host-socket descriptors or a second Sentry
 runtime. Neither transparent option removes the need for a trusted client CA.
 
+### Milestone 3: Multi-route Transparent Mediation (Stage 28)
+
+Milestone 3 implements the follow-up above with the Sentry `connect(2)`
+option, generalized from one static mapping to a per-sandbox pool:
+
+- **Configuration.** `transparent = true` selects transparent mode;
+  `synthetic_ip` becomes the optional pool *base* (default `198.18.0.1`,
+  must stay inside `198.18.0.0/15`) and its presence alone still implies
+  transparent mode, so Milestone-2 configs keep working unchanged. The
+  single-route restriction is dropped: every `[[route]]` is admitted, with
+  any port (the guest dials `synthetic:port`; DNS carries no port, so the
+  port dimension is checked at connect time).
+- **Address pool.** Policy DNS allocates one stable synthetic address per
+  approved name on first resolution, from `base` upward. The name↔address
+  map lives in the Sentry for the sandbox lifetime and addresses are never
+  recycled to another name (the follow-up's anti-confusion rule); pool
+  exhaustion answers NXDOMAIN rather than reusing. Unknown names remain
+  NXDOMAIN; AAAA on an approved name remains NODATA.
+- **Route identity: a trusted prefix.** The gateway cannot infer the route
+  from client bytes (SNI/Host are untrusted), so the Sentry tells it: after
+  the mapped connection is established and before any guest byte, the
+  netstack prepends one line, `AVISOR-DST <host> <port>\n`, drawn from the
+  Sentry's own mapping. The gateway reads that line (bounded), selects the
+  route from its *own* config, and only then starts TLS; a mismatched SNI
+  is still refused by the certificate resolver, so the prefix and TLS name
+  must agree. The prefix is trustworthy because in transparent mode the
+  guest cannot open a raw connection to the gateway listener at all —
+  `connect` to it is `EPERM` — so every accepted connection arrived through
+  the Sentry's mapping path. (The host can reach the listener; the host is
+  trusted.) The netstack holds the prefix until the socket is established
+  and flushes it ahead of guest data, preserving stream order for
+  non-blocking connects; `getpeername(2)` keeps reporting the synthetic
+  peer.
+- **Handshake.** The gateway reports `TRANSPARENT <pool-base>` plus one
+  `ROUTE <host> <port>` line per route; the Sentry builds its approved-name
+  set and pool from that, never from the config file (the supervisor still
+  does not parse gateway configuration).
+
+DNS over TCP, IPv6 synthetic addresses, shared-link authentication, and
+managed-container lifecycle remain out of scope, as does per-connection
+policy reload.
+
 ## Limits and Verification
 
 Start with inspectable HTTP/1.1 over TLS. Certificate pinning, client-held
