@@ -68,10 +68,11 @@ Guest application       Host-side gateway                  Upstream API
 ### Milestone 1: Explicit Inspection Proxy
 
 - Run the gateway as an opt-in companion process. Reuse TAP networking and
-  the existing `--env` option for clients that honor `HTTPS_PROXY`, and
   provision the gateway CA's public certificate through the workload's normal
-  trust configuration. Do not put the CA private key or upstream token in the
-  rootfs, guest environment, or CLI arguments.
+  trust configuration. The CONNECT ingress protocol remains a useful
+  compatibility and test surface, but Avisor does not activate it through
+  process-global proxy environment variables. Do not put the CA private key
+  or upstream token in the rootfs, guest environment, or CLI arguments.
 - Admit one exact hostname and port initially. Use configured upstream
   identities rather than a caller-selected dial target. Check the tunnel
   authority and TLS name, then validate HTTP request authority, method, and
@@ -96,7 +97,7 @@ Guest application       Host-side gateway                  Upstream API
   infrastructure. Cover IPv4 and IPv6 and deny direct TCP and UDP/QUIC;
   guest DNS to any resolver address is answered locally as policy DNS
   rather than forwarded. Keep gateway-originated upstream traffic separate.
-  Proxy variables alone are configuration, not enforcement.
+  Client-side proxy settings alone are configuration, not enforcement.
 
 ### Milestone 2: Transparent Mediation
 
@@ -134,8 +135,9 @@ bounded queue drives `poll`, `FIONREAD`, and receives. The Sentry permits
 UDP/53 to any address (the destination is never dialed) and maps only
 `synthetic_ip:443` to the gateway TCP listener. The guest still sees the
 synthetic peer from `getpeername(2)`. Raw TLS enters the same HTTP validation
-and injection code as explicit CONNECT. Omitting `synthetic_ip` keeps
-explicit CONNECT mode unchanged.
+and injection code as explicit CONNECT. Production Avisor launches use
+transparent mode; explicit CONNECT is retained as a directly configured
+compatibility and test protocol, not an environment-driven launch mode.
 
 DNS over TCP, multi-route or IPv6 synthetic addresses, shared-link
 authentication, and managed-container lifecycle are not part of this slice.
@@ -269,11 +271,13 @@ The concrete decisions taken, beyond what the sections above prescribe:
   (`etc/ssl/certs/ca-certificates.crt`, or the RHEL path when that is what
   the rootfs has), served virtually via the Stage 16 `BindFile` mechanism
   so a read-only rootfs is unaffected.
-- **Proxy configuration.** The CLI seeds `https_proxy`/`HTTPS_PROXY` in the
-  guest environment with the gateway's handshake address (a user-supplied
-  value wins), so clients that honor proxy variables need no manual
-  `--env`. Clients that honor no proxy configuration at all remain
-  Milestone 2's transparent-mediation case.
+- **Client routing.** Current Avisor launches do not seed or honor
+  process-global HTTP proxy variables for egress mediation. Container
+  preparation removes inherited and user-supplied proxy variables whenever
+  `--egress` is active. Policy DNS plus the Sentry's transparent destination
+  mapping select the gateway. The explicit CONNECT ingress remains available
+  for focused compatibility tests through a client's direct command-line
+  option.
 - **Sandbox authentication.** Listener isolation, the design's first
   option: the gateway binds the host side of the dedicated per-sandbox
   veth pair, so only that sandbox can reach it. Proxy authentication
@@ -307,12 +311,13 @@ The concrete decisions taken, beyond what the sections above prescribe:
 - **Managed mode.** `avisor create` does not yet spawn the gateway; the
   same three-line pattern in `run_shim` is follow-up work.
 - **Verification.** `tests/syscalls.rs::stage26_egress_gateway_injects_and_denies`
-  covers the Milestone-1 checklist with a local python TLS upstream and a
-  synthetic token — with **no proxy or CA environment variables passed**:
-  single injected header despite client duplicates, replace-mode
-  placeholder rules, 403 for unconfigured authorities, relayed-not-followed
-  redirects, EPERM for direct egress, automatic proxy-variable seeding, and
-  token absence from the guest environment and gateway logs.
+  covers the gateway with a local python TLS upstream and a synthetic token:
+  explicit CONNECT is selected by curl's direct `--proxy` argument, while
+  transparent mode needs no client proxy configuration. The test covers a
+  single injected header despite client duplicates, replace-mode placeholder
+  rules, 403 for unconfigured authorities, relayed-not-followed redirects,
+  EPERM for direct egress, removal of proxy environment variables, and token
+  absence from the guest environment and gateway logs.
 
 ## Follow-up: Scripted Policies (Stage 27)
 

@@ -141,8 +141,7 @@ pub struct ContainerSpec {
     pub egress_allow: Option<(std::net::IpAddr, u16)>,
     /// Transparent-mode metadata reported by the gateway handshake: the
     /// synthetic pool base and every approved route identity (Milestones
-    /// 2–3). Requires `egress_allow`; preparation installs policy DNS and
-    /// strips inherited proxy variables.
+    /// 2–3). Requires `egress_allow`; preparation installs policy DNS.
     pub egress_transparent: Option<crate::egress_spawn::TransparentInfo>,
 }
 
@@ -249,11 +248,11 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
     }
     let gateway = spec.egress_allow.map(|(ip, port)| std::net::SocketAddr::new(ip, port));
     let transparent = spec.egress_transparent;
-    if transparent.is_some() {
-        if !gateway.is_some_and(|addr| addr.is_ipv4()) {
-            return Err(bad("transparent egress requires an IPv4 gateway".into()));
-        }
-        // Inherited proxy settings must not defeat transparent DNS routing.
+    if gateway.is_some() {
+        // Egress mediation is selected by the Sentry's destination mapping,
+        // not by process-global proxy configuration. Remove inherited and
+        // user-supplied proxy variables so an application cannot silently
+        // bypass policy DNS or revive the retired environment-proxy path.
         envp.retain(|entry| {
             !entry.split_once('=').is_some_and(|(key, _)| {
                 ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
@@ -261,6 +260,9 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
                     .any(|proxy| key.eq_ignore_ascii_case(proxy))
             })
         });
+    }
+    if transparent.is_some() && !gateway.is_some_and(|addr| addr.is_ipv4()) {
+        return Err(bad("transparent egress requires an IPv4 gateway".into()));
     }
 
     // The mount plan: user tmpfs mounts first, then the /etc files (kiri's

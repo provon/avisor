@@ -25,11 +25,11 @@ Three smaller lessons fell out of the implementation:
   and the HTTP `Host` header can each name a different host. A proxy that
   checks only one can be smuggled across hosts on a reused tunnel, so the
   gateway validates all three against the route on *every* request.
-- **Proxy variables are configuration, not enforcement.** Setting
-  `https_proxy` in the guest environment merely asks politely. The
-  enforcement half is a default-deny egress policy at the syscall boundary:
-  with the gateway configured, the Sentry's `connect(2)` and datagram paths
-  refuse everything except the gateway's address.
+- **Client routing and enforcement are separate.** The original explicit
+  CONNECT milestone could be selected by client proxy configuration, but
+  current Avisor launches remove process-global proxy variables and use
+  transparent policy DNS plus Sentry destination mapping. The enforcement
+  half remains a default-deny egress policy at the syscall boundary.
 - **A placeholder is a reference, not proof.** Replace mode lets an SDK
   carry an opaque placeholder instead of a token; the gateway substitutes
   only the exact configured placeholder and refuses anything else, because
@@ -65,9 +65,8 @@ Three smaller lessons fell out of the implementation:
 - **Container wiring**: `--egress FILE`; the CA is injected as a read-only
   `BindFile` both at `/etc/ssl/certs/avisor-egress-ca.pem` and appended to
   the rootfs's system CA bundle (so no `SSL_CERT_FILE` is needed); the
-  guest's egress allow-list is the gateway's listen address; and
-  `https_proxy`/`HTTPS_PROXY` are seeded automatically (a user-supplied
-  value wins), so no manual `--env` is needed either.
+  guest's egress policy comes from the gateway handshake; current container
+  preparation removes inherited proxy environment variables.
 - **`EgressPolicy`** (`kernel/egress.rs`): `Open` without `--egress`
   (unchanged behavior); with it, `connect(2)` permits only the gateway and
   every datagram send fails with `EPERM` — checked at the syscall boundary
@@ -85,11 +84,11 @@ https://upstream.test:9443/v1/data`
    the public CA certificate and listen address over the socketpair.
 2. `prepare()` injects the CA into the guest — standalone at
    `/etc/ssl/certs/avisor-egress-ca.pem` and appended to the system bundle
-   at `/etc/ssl/certs/ca-certificates.crt` — sets the egress policy to
-   "only `10.203.0.1:8443`", and seeds `https_proxy`/`HTTPS_PROXY` with
-   the gateway address. The sandbox starts; the Gofer, Sentry, and guest
-   never see the CA key or the token.
-3. curl connects to the gateway (the only reachable peer), sends
+   at `/etc/ssl/certs/ca-certificates.crt` — sets the egress policy and
+   removes proxy environment variables. The sandbox starts; the Gofer,
+   Sentry, and guest never see the CA key or the token.
+3. In the historical explicit-mode walkthrough, curl connects to the
+   gateway through a direct `--proxy http://10.203.0.1:8443` argument and sends
    `CONNECT upstream.test:9443`, and the gateway admits it against the
    route table — an unconfigured authority gets 403 here.
 4. The gateway terminates curl's TLS with a certificate for
@@ -134,9 +133,10 @@ sudo ./target/debug/avisor run --net mvs=10.203.0.2/30 --egress gateway.conf \
   /usr/bin/curl -sS https://upstream.test:9443/v1/data
 ```
 
-No proxy or CA environment variables are needed: the CLI seeds
-`https_proxy`/`HTTPS_PROXY` from the gateway handshake, and the gateway CA
-is appended to the rootfs's system bundle.
+No proxy or CA environment variables are used by current transparent mode:
+the Sentry maps approved destinations to the gateway, and the gateway CA is
+appended to the rootfs's system bundle. To exercise the retained explicit
+CONNECT protocol, pass curl `--proxy http://10.203.0.1:8443` directly.
 
 ## Known Limitations and Divergences
 
@@ -148,8 +148,8 @@ is appended to the rootfs's system bundle.
   is follow-up work, as the design doc anticipates.
 - **Managed containers** (`avisor create`) do not yet spawn the gateway;
   the shim-side wiring is the same three-line pattern and is follow-up.
-- **Transparent mode is single-route and IPv4-only.** The `synthetic_ip`
-  gateway option enables in-Sentry policy DNS on virtual UDP 53 and direct
+- **Transparent mode is IPv4-only.** Stage 28 generalized it to multiple
+  routes and ports. It uses in-Sentry policy DNS on virtual UDP 53 and direct
   TLS over a dedicated TAP. With a user-owned TAP the launch needs no `sudo`.
   DNS over TCP, shared links, and managed containers are not supported.
   See the design document for configuration and usage.

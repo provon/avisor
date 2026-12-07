@@ -3485,7 +3485,8 @@ server.serve_forever()
     assert!(wait_for_port("127.0.0.1", 9443), "upstream did not start");
 
     // Run one guest command with the egress gateway and a configurable
-    // environment (the proxy variables are the client's, per the design).
+    // environment. Explicit CONNECT coverage uses curl's command-line proxy
+    // option; Avisor never configures a proxy through the guest environment.
     let run_gateway = |net: &str, envs: &[&str], args: &[&str]| -> (String, String, i32) {
         let avisor = env!("CARGO_BIN_EXE_avisor");
         // AF_PACKET needs privileges. TAP was configured for the invoking
@@ -3505,7 +3506,11 @@ server.serve_forever()
         for env in envs {
             cmd.arg("--env").arg(env);
         }
-        cmd.arg(args[0]).args(&args[1..]);
+        cmd.arg(args[0]);
+        if !net.starts_with("tap:") && args[0] == "/usr/bin/curl" {
+            cmd.args(["--proxy", "http://10.203.0.1:8443"]);
+        }
+        cmd.args(&args[1..]);
         let child = cmd
             .process_group(0)
             .stdout(Stdio::piped())
@@ -3515,11 +3520,7 @@ server.serve_forever()
         collect_sandbox(child, Duration::from_secs(30))
     };
     let run_egress = |envs: &[&str], args: &[&str]| run_gateway(&veth.net_spec(), envs, args);
-    // No proxy or CA environment variables are passed: `--egress` seeds
-    // https_proxy/HTTPS_PROXY automatically, and the gateway CA is appended
-    // to the rootfs's system bundle, so the client works with its normal
-    // trust configuration (the design doc's provisioning rule).
-    let proxy_env: [&str; 0] = [];
+    let proxy_env = ["https_proxy=http://192.0.2.1:9999", "ALL_PROXY=http://192.0.2.1:9999"];
 
     // 1. An upstream redirect is relayed, never followed: the client sees
     //    the 302 and the upstream log shows exactly one request (with the
@@ -3577,10 +3578,9 @@ server.serve_forever()
     let log = std::fs::read_to_string(&upstream_log).unwrap();
     assert!(!log.contains("other.test"), "no upstream request for other.test: {log}");
 
-    // 5. Without the proxy variables, direct egress is denied by policy:
-    //    the connect to the upstream's address fails with EPERM (asserted
-    //    via python for the precise errno; curl prints only a generic
-    //    connect failure for it).
+    // 5. Direct egress is denied by policy: the connect to the upstream's
+    //    address fails with EPERM (asserted via python for the precise
+    //    errno; curl prints only a generic connect failure for it).
     let (_out, err, code) = run_egress(
         &[],
         &["/usr/bin/python3", "-c", "import socket; socket.socket().connect(('10.203.0.1', 9443))"],
@@ -3591,14 +3591,20 @@ server.serve_forever()
         "expected EPERM; stderr:\n{err}"
     );
 
-    // 6. Hygiene: the proxy variables are seeded automatically (no manual
-    //    --env), and the token appears neither in the guest's environment
-    //    nor in the gateway's log output.
+    // 6. Hygiene: inherited and user-supplied proxy variables are removed,
+    //    and the token appears neither in the guest's environment nor in
+    //    the gateway's log output.
     let (out, err, code) = run_egress(&proxy_env, &["/usr/bin/env"]);
     assert_eq!(code, 0, "env run failed; stderr:\n{err}");
     assert!(
-        out.contains("https_proxy=http://10.203.0.1:8443"),
-        "https_proxy must be seeded automatically: {out}"
+        !out.lines().any(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+                    .iter()
+                    .any(|proxy| key.eq_ignore_ascii_case(proxy))
+            })
+        }),
+        "proxy variables must be absent under egress mediation: {out}"
     );
     assert!(!out.contains(token), "token leaked into the guest environment");
     assert!(!err.contains(token), "token leaked into the gateway log");
@@ -3620,7 +3626,7 @@ server.serve_forever()
     let tap_spec = format!("tap:{}=10.203.1.2/30", tap.name);
     let (out, err, code) = run_gateway(
         &tap_spec,
-        &["HTTPS_PROXY=http://192.0.2.1:9999", "ALL_PROXY=http://192.0.2.1:9999"],
+        &proxy_env,
         &["/usr/bin/curl", "-fsS", "https://upstream.test/v1/transparent"],
     );
     assert_eq!(code, 0, "transparent request failed; stderr:\n{err}");
@@ -3840,7 +3846,11 @@ server.serve_forever()
             .arg(veth.net_spec())
             .arg("--egress")
             .arg(&config);
-        cmd.arg(args[0]).args(&args[1..]);
+        cmd.arg(args[0]);
+        if args[0] == "/usr/bin/curl" {
+            cmd.args(["--proxy", "http://10.204.0.1:8443"]);
+        }
+        cmd.args(&args[1..]);
         let child = cmd
             .process_group(0)
             .stdout(Stdio::piped())
@@ -3912,6 +3922,16 @@ server.serve_forever()
     let (out, err, code) = run_egress(&["/usr/bin/env"]);
     assert_eq!(code, 0, "env run failed; stderr:\n{err}");
     assert!(!out.contains(token), "token leaked into the guest environment");
+    assert!(
+        !out.lines().any(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+                    .iter()
+                    .any(|proxy| key.eq_ignore_ascii_case(proxy))
+            })
+        }),
+        "proxy variables must be absent under egress mediation: {out}"
+    );
     assert!(!err.contains(token), "token leaked into the gateway log");
 }
 

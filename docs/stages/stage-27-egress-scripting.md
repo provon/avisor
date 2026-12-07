@@ -108,10 +108,12 @@ behavior is deterministic and testable.
 
 ## End-to-end walkthrough
 
-A guest `curl https://script.test:9444/v1/data` with `--egress` runs:
+A guest `curl --proxy http://10.204.0.1:8443
+https://script.test:9444/v1/data` with the explicit compatibility ingress
+runs:
 
-1. curl reads the auto-seeded `https_proxy`, CONNECTs to the gateway over
-   the dedicated veth pair; the route table admits `script.test:9444`.
+1. curl uses its direct command-line proxy option and CONNECTs to the gateway
+   over the dedicated veth pair; the route table admits `script.test:9444`.
 2. TLS terminates with the gateway-CA leaf; the request head parses under
    the 16 KiB bound; `Host` and `path_prefix` checks pass (gateway-owned).
 3. The connection's Lua VM (created on first use, script already validated

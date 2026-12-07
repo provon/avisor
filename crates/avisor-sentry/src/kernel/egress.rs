@@ -1,14 +1,12 @@
 //! Default-deny guest egress policy (Stage 26; Milestones 1–3 of
 //! `docs/design/https-egress-mediation.md`).
 //!
-//! When a container runs with an egress gateway (`--egress`), the proxy
-//! variables in the guest's environment are configuration, not enforcement:
-//! nothing would otherwise stop the guest from opening a direct connection
-//! around the gateway and exfiltrating or fetching without mediation. This
-//! policy is the enforcement half: the Sentry's `connect(2)` and datagram
-//! send paths refuse any destination outside the allow-list (the gateway's
-//! address) with `EPERM`, so the only reachable network peer is the
-//! mediating gateway. With no gateway configured the policy is `Open` and
+//! When a container runs with an egress gateway (`--egress`), the Sentry's
+//! transparent destination mapping selects the gateway without relying on
+//! process-global proxy environment variables. The Sentry's `connect(2)`
+//! and datagram send paths also refuse any destination outside the policy
+//! allow-list with `EPERM`, so the workload cannot open a direct connection
+//! around mediation. With no gateway configured the policy is `Open` and
 //! behavior is exactly as before.
 //!
 //! The check lives at the syscall boundary — the workload-side boundary the

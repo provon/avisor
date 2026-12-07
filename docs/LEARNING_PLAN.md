@@ -1211,8 +1211,8 @@ reachable peer.
 - Credential-injection patterns: route-level **inject** (strip duplicates,
   set one) versus **replace** (a sandbox-scoped placeholder the SDK carries
   instead of the token), and why unknown placeholders must be refused.
-- Default-deny egress as the enforcement half: proxy variables are
-  configuration, not enforcement.
+- Default-deny egress as the enforcement half: client routing configuration
+  is not enforcement.
 - Secrets hygiene: the CA private key and upstream token never enter the
   rootfs, the guest environment, CLI arguments, or logs.
 
@@ -1226,29 +1226,30 @@ reachable peer.
       EOF-driven teardown.
 - [x] Container wiring: `--egress FILE`, the CA `BindFile` at
       `/etc/ssl/certs/avisor-egress-ca.pem` **and** appended to the rootfs's
-      system CA bundle (no `SSL_CERT_FILE` needed), automatic
-      `https_proxy`/`HTTPS_PROXY` seeding (no manual `--env` needed), and
-      the guest egress allow-list from the handshake.
+      system CA bundle (no `SSL_CERT_FILE` needed), removal of inherited
+      proxy environment variables, and the guest egress policy from the
+      handshake.
 - [x] `EgressPolicy` in the Sentry: `connect(2)` and datagram sends limited
       to the gateway address (`EPERM` otherwise); `Open` without `--egress`.
 - [x] End-to-end verification with a local TLS upstream and a synthetic
       token: injection, replacement, authority refusal, relayed redirects,
-      direct-egress denial, and token hygiene — all with zero proxy/CA
-      environment variables passed.
+      direct-egress denial, and token hygiene.
 
 **Milestone:** ✅ **PASSED** (2026-12-04) — a sandboxed curl keeps its
 original API URL and calls the allowed route without the upstream token and
-without any proxy or CA environment configuration (the CLI seeds the proxy
-variables; the gateway CA rides the system bundle); the upstream sees
+without any proxy or CA environment configuration in transparent mode (the
+Sentry's policy DNS and destination mapping select the gateway, while the
+gateway CA rides the system bundle); the upstream sees
 exactly one injected header even when the client sends duplicates; wrong
 authorities, wrong placeholders, and direct egress fail without a
 credential-bearing upstream request; redirects are relayed, not followed;
 the token appears in neither the guest environment nor the gateway logs.
 
-**Follow-up:** a single-route transparent mode uses in-Sentry policy DNS
-and an exact TCP destination mapping over a dedicated TAP. Applications can
-keep their URLs without proxy environment variables. DNS does not bind a
-host port, so a preconfigured user-owned TAP supports rootless launch. See
+**Follow-up:** transparent mode uses in-Sentry policy DNS and exact TCP
+destination mappings over a dedicated TAP. Applications keep their URLs
+without proxy environment variables; Avisor removes inherited proxy
+variables whenever egress mediation is active. DNS does not bind a host
+port, so a preconfigured user-owned TAP supports rootless launch. See
 [`docs/design/https-egress-mediation.md`](design/https-egress-mediation.md#milestone-2-transparent-mediation)
 for setup and limitations.
 
